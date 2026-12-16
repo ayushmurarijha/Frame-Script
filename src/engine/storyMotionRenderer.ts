@@ -1,0 +1,1844 @@
+import type {
+  CinematicMood,
+  DioramaSetting,
+  MotionIntensity,
+  SceneItem,
+  StoryMotionConfig,
+  StoryMotionTemplate,
+} from '../types/video';
+import { getCachedBlurredBackdrop, getCinematicGrade } from './cinematicEffects';
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
+function easeOutCubic(t: number): number {
+  const c = clamp(t, 0, 1);
+  return 1 - Math.pow(1 - c, 3);
+}
+
+function easeInOutCubic(t: number): number {
+  const c = clamp(t, 0, 1);
+  return c < 0.5 ? 4 * c * c * c : 1 - Math.pow(-2 * c + 2, 3) / 2;
+}
+
+function easeOutBack(t: number): number {
+  const c = clamp(t, 0, 1);
+  const c1 = 1.45;
+  const c3 = c1 + 1;
+  return 1 + c3 * Math.pow(c - 1, 3) + c1 * Math.pow(c - 1, 2);
+}
+
+function drawRoundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+) {
+  const rad = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rad);
+  ctx.arcTo(x + w, y + h, x, y + h, rad);
+  ctx.arcTo(x, y + h, x, y, rad);
+  ctx.arcTo(x, y, x + w, y, rad);
+  ctx.closePath();
+}
+
+function wrapLines(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxW: number,
+  maxLines = 2,
+): string[] {
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [];
+  const lines: string[] = [];
+  let cur = '';
+  for (const word of words) {
+    const test = cur ? `${cur} ${word}` : word;
+    if (ctx.measureText(test).width > maxW && cur) {
+      lines.push(cur);
+      cur = word;
+      if (lines.length >= maxLines - 1) break;
+    } else {
+      cur = test;
+    }
+  }
+  if (cur) lines.push(cur);
+  // Truncate final line cleanly if still wider
+  const lastIdx = lines.length - 1;
+  if (lastIdx >= 0 && ctx.measureText(lines[lastIdx]).width > maxW) {
+    let trimmed = lines[lastIdx];
+    while (trimmed.length > 4 && ctx.measureText(`${trimmed}…`).width > maxW) {
+      trimmed = trimmed.slice(0, -1);
+    }
+    lines[lastIdx] = `${trimmed}…`;
+  }
+  return lines.slice(0, maxLines);
+}
+
+function drawCoverImage(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLImageElement,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  zoom = 1.04,
+  panX = 0,
+  panY = 0,
+  focalY = 0.38,
+) {
+  if (!img.complete || img.naturalWidth === 0 || img.naturalHeight === 0) return;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  const minScale = 1 + 2 * Math.max(Math.abs(panX), Math.abs(panY)) + 0.02;
+  const effZoom = Math.max(zoom, minScale);
+  const scale = Math.max(w / img.naturalWidth, h / img.naturalHeight) * effZoom;
+  const dw = img.naturalWidth * scale;
+  const dh = img.naturalHeight * scale;
+  const dx = clamp(x + (w - dw) * 0.5 + panX * w, x + w - dw, x);
+  const dy = clamp(y + (h - dh) * focalY + panY * h, y + h - dh, y);
+  ctx.drawImage(img, dx, dy, dw, dh);
+}
+
+function intensityFactor(intensity?: MotionIntensity): number {
+  if (intensity === 'subtle') return 0.72;
+  if (intensity === 'epic') return 1.32;
+  return 1.0;
+}
+
+/**
+ * Smartly infers a ready-to-render StoryMotionConfig when a scene is switched to
+ * "motion-story" without pre-generated storyMotion metadata.
+ */
+export function inferStoryMotionConfig(scene: SceneItem): StoryMotionConfig {
+  if (scene.storyMotion && scene.storyMotion.template) {
+    return {
+      template: scene.storyMotion.template,
+      setting: scene.storyMotion.setting || 'cityscape',
+      headline:
+        scene.storyMotion.headline?.trim() ||
+        scene.photoCaption ||
+        scene.celebrityName ||
+        'Story Beat',
+      beats:
+        scene.storyMotion.beats && scene.storyMotion.beats.filter(Boolean).length > 0
+          ? scene.storyMotion.beats.filter(Boolean).slice(0, 4)
+          : deriveBeatsFromNarration(scene.narration),
+      metricStart: scene.storyMotion.metricStart || '',
+      metricEnd: scene.storyMotion.metricEnd || scene.calloutStat || '',
+      routeFrom: scene.storyMotion.routeFrom || '',
+      routeTo: scene.storyMotion.routeTo || '',
+      intensity: scene.storyMotion.intensity || 'dynamic',
+    };
+  }
+
+  const text = `${scene.narration} ${scene.calloutStat || ''} ${scene.brollQuery || ''}`.toLowerCase();
+  const beats = deriveBeatsFromNarration(scene.narration);
+
+  let template: StoryMotionTemplate = 'parallax-diorama';
+  let setting: DioramaSetting = 'cityscape';
+
+  if (/\bvs\b|versus|against|rivals?|critics?|clash|2g|3g|4g|before|after|ford|batwara/.test(text)) {
+    template = 'versus-clash';
+  } else if (/\b\d+\s*(%|million|billion|crore|lakh|km|months?|days?|x|times)\b|record|growth|scale|revenue|profit|rise|surge/.test(text)) {
+    template = 'growth-curve';
+  } else if (/journey|map|route|from|to|city|india|global|world|jamnagar|mumbai|london|melbourne|detroit/.test(text)) {
+    template = 'journey-map';
+  } else if (/\b(19\d\d|20\d\d)\b/.test(text)) {
+    template = 'timeline-reel';
+  } else if ((scene.photoCandidates?.length ?? 0) >= 2) {
+    template = 'photo-collage-drift';
+  }
+
+  if (/rocket|space|isro|mars|moon|orbit|launch|satellite|missile/.test(text)) {
+    setting = 'space';
+  } else if (/cricket|stadium|world cup|match|century|kohli|dhoni|crowd|goal|olympic/.test(text)) {
+    setting = 'stadium';
+  } else if (/refinery|factory|steel|oil|plant|industrial|manufactur|car|auto/.test(text)) {
+    setting = 'industrial';
+  } else if (/4g|5g|jio|fiber|telecom|internet|digital|network|ai|tech|data/.test(text)) {
+    setting = 'network';
+  } else if (/ocean|sea|ship|port|coast|harbor|island|wave/.test(text)) {
+    setting = 'ocean';
+  }
+
+  const years = scene.narration.match(/\b(19\d\d|20\d\d)\b/g);
+
+  return {
+    template,
+    setting,
+    headline: scene.photoCaption || scene.celebrityName || scene.calloutStat || 'Turning Point',
+    beats,
+    metricStart: years?.[0] || 'START',
+    metricEnd: scene.calloutStat || years?.[1] || 'BREAKTHROUGH',
+    routeFrom: scene.photoCaption?.split(/[·,-]/)[0]?.trim() || 'Origin',
+    routeTo: 'Global Impact',
+    intensity: 'dynamic',
+  };
+}
+
+function deriveBeatsFromNarration(narration: string): string[] {
+  const clean = (narration || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return ['The Spark', 'The Turning Point', 'The Breakthrough'];
+  const clauses = clean
+    .split(/[.!?;।,]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 4);
+
+  if (clauses.length >= 2) {
+    return clauses.slice(0, 3).map((c) => {
+      const words = c.split(/\s+/);
+      return words.length > 6 ? `${words.slice(0, 6).join(' ')}…` : c;
+    });
+  }
+
+  const words = clean.split(/\s+/);
+  const chunkSize = Math.max(2, Math.ceil(words.length / 3));
+  const out: string[] = [];
+  for (let i = 0; i < words.length && out.length < 3; i += chunkSize) {
+    out.push(words.slice(i, i + chunkSize).join(' '));
+  }
+  return out.length > 0 ? out : [clean];
+}
+
+/**
+ * Draws the shared atmospheric canvas backdrop for motion storytelling templates.
+ */
+function drawStoryBackdrop(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  mood: CinematicMood,
+  timeSec: number,
+  ambientImg: HTMLImageElement | null,
+  ambientOpacity = 0.24,
+) {
+  const grade = getCinematicGrade(mood);
+
+  // Rich radial studio depth gradient
+  const gx = w * (0.5 + Math.sin(timeSec * 0.28) * 0.08);
+  const gy = h * 0.34;
+  const bg = ctx.createRadialGradient(gx, gy, Math.min(w, h) * 0.04, w * 0.5, h * 0.5, Math.max(w, h) * 0.85);
+  bg.addColorStop(0, grade.baseMid);
+  bg.addColorStop(1, grade.baseDark);
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, w, h);
+
+  // Optional softly blurred moving photo wash for documentary richness
+  if (ambientImg && ambientOpacity > 0.01) {
+    const blurred = getCachedBlurredBackdrop(ambientImg);
+    if (blurred) {
+      ctx.save();
+      ctx.globalAlpha = ambientOpacity;
+      const scale = Math.max(w / blurred.width, h / blurred.height) * 1.15;
+      const bw = blurred.width * scale;
+      const bh = blurred.height * scale;
+      const driftX = Math.sin(timeSec * 0.32) * w * 0.03;
+      ctx.drawImage(blurred, (w - bw) / 2 + driftX, (h - bh) / 2, bw, bh);
+      ctx.restore();
+    }
+  }
+}
+
+/**
+ * Draws a sleek animated bottom-above-subtitle beat ribbon showing progressive visual story beats.
+ */
+function drawProgressiveBeatRail(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  beats: string[],
+  progress: number,
+  accent: string,
+  yFraction = 0.71,
+) {
+  if (beats.length === 0) return;
+  const count = Math.min(4, beats.length);
+  const activeIdx = Math.min(count - 1, Math.floor(progress * count));
+
+  const marginX = w * 0.06;
+  const totalW = w - marginX * 2;
+  const gap = Math.max(10, w * 0.014);
+  const cardW = (totalW - gap * (count - 1)) / count;
+  const cardH = Math.max(46, Math.min(68, h * 0.095));
+  const y = h * yFraction - cardH / 2;
+
+  const fontSize = Math.round(Math.max(11, Math.min(16, cardW * 0.062, h * 0.022)));
+
+  for (let i = 0; i < count; i++) {
+    const revealStart = (i / count) * 0.88;
+    const localT = clamp((progress - revealStart) / 0.16, 0, 1);
+    const enter = easeOutCubic(localT);
+    const isCurrent = i === activeIdx;
+    const isPast = i < activeIdx;
+
+    const cx = marginX + i * (cardW + gap);
+    const cy = y + (1 - enter) * 18;
+
+    ctx.save();
+    ctx.globalAlpha = 0.24 + enter * (isCurrent ? 0.76 : isPast ? 0.62 : 0.45);
+
+    // Glass slate container
+    ctx.fillStyle = isCurrent ? 'rgba(15, 20, 29, 0.88)' : 'rgba(11, 14, 20, 0.72)';
+    drawRoundedRectPath(ctx, cx, cy, cardW, cardH, 8);
+    ctx.fill();
+
+    ctx.strokeStyle = isCurrent ? accent : 'rgba(255, 255, 255, 0.14)';
+    ctx.lineWidth = isCurrent ? 1.8 : 1;
+    drawRoundedRectPath(ctx, cx, cy, cardW, cardH, 8);
+    ctx.stroke();
+
+    // Animated top progress bar inside active card
+    if (isCurrent || isPast) {
+      const segProgress = isPast
+        ? 1
+        : clamp((progress - i / count) * count, 0, 1);
+      ctx.fillStyle = accent;
+      ctx.fillRect(cx + 8, cy + 2, Math.max(0, (cardW - 16) * segProgress), 2.5);
+    }
+
+    // Editorial step index + beat text
+    ctx.font = `700 ${Math.max(9, fontSize - 3)}px "JetBrains Mono", monospace`;
+    ctx.fillStyle = isCurrent ? accent : 'rgba(203, 213, 225, 0.55)';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText(String(i + 1).padStart(2, '0'), cx + 11, cy + 9);
+
+    ctx.font = `600 ${fontSize}px "Plus Jakarta Sans", sans-serif`;
+    ctx.fillStyle = isCurrent ? '#FFFFFF' : '#CBD5E1';
+    const lines = wrapLines(ctx, beats[i], cardW - 38, 2);
+    const lineH = fontSize * 1.18;
+    const textStartY = lines.length === 1 ? cy + cardH * 0.5 - fontSize * 0.5 : cy + 12;
+    lines.forEach((ln, li) => {
+      ctx.fillText(ln, cx + 32, textStartY + li * lineH);
+    });
+
+    ctx.restore();
+  }
+}
+
+/* ============================================================================
+ * 1. PARALLAX DIORAMA — True Multi-Plane 2.5D Moving Illustrated World
+ * ========================================================================== */
+function renderParallaxDiorama(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  cfg: StoryMotionConfig,
+  mood: CinematicMood,
+  progress: number,
+  timeSec: number,
+  primaryImg: HTMLImageElement | null,
+) {
+  const grade = getCinematicGrade(mood);
+  const speed = intensityFactor(cfg.intensity);
+  const setting: DioramaSetting = cfg.setting || 'cityscape';
+  const cameraPan = (progress - 0.5) * w * 0.16 * speed;
+
+  drawStoryBackdrop(ctx, w, h, mood, timeSec, primaryImg, 0.16);
+
+  // Sky glow / rising sun or horizon beacon
+  const sunX = w * (0.64 - progress * 0.12 * speed);
+  const sunY = h * (setting === 'space' ? 0.52 : 0.42);
+  const sunR = Math.min(w, h) * 0.34;
+  const sunGrad = ctx.createRadialGradient(sunX, sunY, 4, sunX, sunY, sunR);
+  sunGrad.addColorStop(0, grade.rayColor);
+  sunGrad.addColorStop(0.55, grade.highlightTint);
+  sunGrad.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = sunGrad;
+  ctx.fillRect(0, 0, w, h);
+
+  const horizonY = h * 0.64;
+
+  // Distant parallax layer 1 (mountains / clouds / starfield)
+  if (setting === 'space') {
+    // Deep parallax starfield + curved planet horizon
+    ctx.save();
+    for (let i = 0; i < 65; i++) {
+      const sx = (((i * 197.3) % w) - cameraPan * (0.12 + (i % 4) * 0.08) + w * 2) % w;
+      const sy = ((i * 89.7) % (h * 0.68));
+      const twinkle = 0.3 + 0.7 * Math.abs(Math.sin(timeSec * 1.8 + i));
+      ctx.fillStyle = `rgba(240, 248, 255, ${(twinkle * 0.78).toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(sx, sy, (i % 3 === 0 ? 2 : 1.1), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // Curved luminous earth limb
+    ctx.beginPath();
+    ctx.arc(w * 0.5 - cameraPan * 0.2, h * 1.52, h * 0.96, Math.PI * 1.15, Math.PI * 1.85);
+    ctx.strokeStyle = grade.accent;
+    ctx.lineWidth = 4;
+    ctx.shadowColor = grade.accent;
+    ctx.shadowBlur = 24;
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    // Ascending rocket + glowing exhaust trail
+    const rProg = easeInOutCubic(progress);
+    const rx = lerp(w * 0.24, w * 0.72, rProg);
+    const ry = lerp(h * 0.62, h * 0.2, Math.pow(rProg, 0.85));
+    const angle = -Math.atan2(h * 0.42, w * 0.48) + Math.PI * 0.5;
+
+    // Exhaust plume arc
+    ctx.beginPath();
+    ctx.moveTo(w * 0.24, h * 0.62);
+    ctx.quadraticCurveTo(w * 0.44, h * 0.44, rx, ry);
+    const trailGrad = ctx.createLinearGradient(w * 0.24, h * 0.62, rx, ry);
+    trailGrad.addColorStop(0, 'rgba(255, 180, 70, 0)');
+    trailGrad.addColorStop(0.7, grade.highlightTint);
+    trailGrad.addColorStop(1, '#FFFFFF');
+    ctx.strokeStyle = trailGrad;
+    ctx.lineWidth = 6;
+    ctx.stroke();
+
+    // Stylized vector rocket silhouette
+    ctx.save();
+    ctx.translate(rx, ry);
+    ctx.rotate(angle);
+    ctx.fillStyle = '#F8FAFC';
+    ctx.beginPath();
+    ctx.moveTo(0, -22);
+    ctx.quadraticCurveTo(9, -6, 8, 12);
+    ctx.lineTo(-8, 12);
+    ctx.quadraticCurveTo(-9, -6, 0, -22);
+    ctx.fill();
+    ctx.fillStyle = grade.accent;
+    ctx.beginPath();
+    ctx.moveTo(-8, 4);
+    ctx.lineTo(-16, 15);
+    ctx.lineTo(-7, 13);
+    ctx.moveTo(8, 4);
+    ctx.lineTo(16, 15);
+    ctx.lineTo(7, 13);
+    ctx.fill();
+    // Flickering thruster flame
+    const flameH = 14 + Math.sin(timeSec * 36) * 5;
+    ctx.fillStyle = '#FDE047';
+    ctx.beginPath();
+    ctx.moveTo(-5, 12);
+    ctx.lineTo(0, 12 + flameH);
+    ctx.lineTo(5, 12);
+    ctx.fill();
+    ctx.restore();
+    ctx.restore();
+  } else if (setting === 'network') {
+    // Glowing fiber-optic topology with zipping data packets & pulsing towers
+    ctx.save();
+    const nodes: Array<{ x: number; y: number; r: number }> = [];
+    for (let i = 0; i < 12; i++) {
+      const nx = w * (0.08 + ((i * 0.083 + (i % 3) * 0.04) % 0.84)) - cameraPan * (0.25 + (i % 3) * 0.14);
+      const ny = h * (0.22 + ((i * 0.19) % 0.42));
+      nodes.push({ x: nx, y: ny, r: 4 + (i % 3) * 2.2 });
+    }
+    // Connecting arcs + traveling light packets
+    for (let i = 0; i < nodes.length; i++) {
+      const a = nodes[i];
+      const b = nodes[(i + 1) % nodes.length];
+      const c = nodes[(i + 3) % nodes.length];
+      [b, c].forEach((target, linkIdx) => {
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.2)';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(target.x, target.y);
+        ctx.stroke();
+
+        // Moving data pulse packet
+        const pt = ((timeSec * (0.55 + linkIdx * 0.2) * speed + i * 0.23) % 1 + 1) % 1;
+        const px = lerp(a.x, target.x, pt);
+        const py = lerp(a.y, target.y, pt);
+        ctx.fillStyle = grade.accent;
+        ctx.beginPath();
+        ctx.arc(px, py, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+    // Pulsing tower rings
+    nodes.forEach((n, idx) => {
+      const pulse = ((timeSec * 0.9 + idx * 0.31) % 1);
+      ctx.strokeStyle = grade.accent;
+      ctx.globalAlpha = (1 - pulse) * 0.55;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, n.r + pulse * 26, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = '#F8FAFC';
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2);
+      ctx.fill();
+    });
+    ctx.restore();
+  } else if (setting === 'stadium') {
+    // Stadium bowl silhouette + sweeping floodlights + animated pitch glow
+    ctx.save();
+    // Floodlight beams sweeping
+    for (let i = 0; i < 4; i++) {
+      const lx = w * (0.15 + i * 0.23) - cameraPan * 0.28;
+      const ly = h * 0.18;
+      const sway = Math.sin(timeSec * (0.7 + i * 0.15) + i) * w * 0.08;
+      const beam = ctx.createLinearGradient(lx, ly, lx + sway, h * 0.72);
+      beam.addColorStop(0, 'rgba(255, 250, 235, 0.34)');
+      beam.addColorStop(1, 'rgba(255, 250, 235, 0)');
+      ctx.fillStyle = beam;
+      ctx.beginPath();
+      ctx.moveTo(lx - 8, ly);
+      ctx.lineTo(lx + 8, ly);
+      ctx.lineTo(lx + sway + w * 0.11, h * 0.75);
+      ctx.lineTo(lx + sway - w * 0.11, h * 0.75);
+      ctx.closePath();
+      ctx.fill();
+
+      // Floodlight pylon lamp head
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(lx - 14, ly - 5, 28, 8);
+    }
+    // Curved stadium tiers
+    ctx.fillStyle = 'rgba(10, 14, 22, 0.78)';
+    ctx.beginPath();
+    ctx.moveTo(0, horizonY + 40);
+    ctx.quadraticCurveTo(w * 0.5 - cameraPan * 0.35, horizonY - h * 0.22, w, horizonY + 40);
+    ctx.lineTo(w, h);
+    ctx.lineTo(0, h);
+    ctx.closePath();
+    ctx.fill();
+    // Glowing green pitch arc
+    const pitch = ctx.createRadialGradient(w * 0.5, horizonY + h * 0.1, 10, w * 0.5, horizonY + h * 0.1, w * 0.55);
+    pitch.addColorStop(0, 'rgba(34, 197, 94, 0.32)');
+    pitch.addColorStop(1, 'rgba(15, 23, 42, 0)');
+    ctx.fillStyle = pitch;
+    ctx.fillRect(0, horizonY - 20, w, h - horizonY + 20);
+    ctx.restore();
+  } else if (setting === 'ocean') {
+    // Parallax ocean horizon, gliding vessel silhouette & shimmering light reflections
+    ctx.save();
+    // Distant mountain headlands
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.05)';
+    ctx.beginPath();
+    ctx.moveTo(0, horizonY);
+    for (let i = 0; i <= 12; i++) {
+      const px = (w * i) / 12 - cameraPan * 0.22;
+      const py = horizonY - Math.abs(Math.sin(i * 0.9 + 0.4)) * h * 0.13;
+      ctx.lineTo(px, py);
+    }
+    ctx.lineTo(w, horizonY);
+    ctx.closePath();
+    ctx.fill();
+
+    // Animated layered ocean waves
+    for (let layer = 0; layer < 4; layer++) {
+      const ly = horizonY + layer * (h * 0.065);
+      const speedL = (layer + 1) * 18 * speed;
+      ctx.fillStyle = `rgba(14, 24, 38, ${(0.45 + layer * 0.14).toFixed(2)})`;
+      ctx.beginPath();
+      ctx.moveTo(0, h);
+      for (let x = 0; x <= w; x += 28) {
+        const wy = ly + Math.sin(x * 0.015 + timeSec * (1.2 + layer * 0.35) + layer * 2) * (6 + layer * 3) + Math.cos(x * 0.008 - timeSec * 0.6) * 4;
+        ctx.lineTo(x - ((timeSec * speedL) % 28), wy);
+      }
+      ctx.lineTo(w, h);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Shimmering water reflection streaks
+    ctx.fillStyle = grade.highlightTint;
+    for (let s = 0; s < 14; s++) {
+      const sy = horizonY + 8 + s * (h * 0.02);
+      const sw = Math.max(18, (140 - s * 7) + Math.sin(timeSec * 3 + s) * 20);
+      const sx = sunX - sw / 2 + Math.sin(timeSec * 2 + s * 1.4) * 14;
+      ctx.fillRect(sx, sy, sw, 2.5);
+    }
+    ctx.restore();
+  } else {
+    // CITYSCAPE or INDUSTRIAL — 3-layer architectural parallax skyline with animated lights / plumes
+    const isIndustrial = setting === 'industrial';
+    ctx.save();
+
+    // Far silhouette layer (0.25x parallax)
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.045)';
+    const farCount = 16;
+    const farW = (w * 1.4) / farCount;
+    for (let i = -2; i < farCount + 2; i++) {
+      const bx = i * farW - cameraPan * 0.25;
+      const bh = h * (0.1 + ((Math.abs(Math.sin(i * 2.31)) * 0.22)));
+      ctx.fillRect(bx, horizonY - bh, farW * 0.84, bh + h * 0.36);
+    }
+
+    // Mid architectural layer (0.55x parallax)
+    const midCount = 13;
+    const midW = (w * 1.45) / midCount;
+    for (let i = -2; i < midCount + 2; i++) {
+      const bx = i * midW - cameraPan * 0.55;
+      const bh = h * (0.14 + Math.abs(Math.cos(i * 1.73 + 0.4)) * 0.28);
+      const bw = midW * (isIndustrial ? 0.62 : 0.78);
+      const by = horizonY - bh;
+
+      ctx.fillStyle = 'rgba(11, 16, 24, 0.86)';
+      ctx.fillRect(bx, by, bw, bh + h * 0.4);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(bx, by, bw, bh);
+
+      if (isIndustrial) {
+        // Refinery flare stack + animated glowing ember plume
+        if (i % 3 === 0) {
+          const sx = bx + bw * 0.5;
+          ctx.fillStyle = '#1E293B';
+          ctx.fillRect(sx - 4, by - 36, 8, 36);
+          const flicker = 0.65 + 0.35 * Math.sin(timeSec * 14 + i);
+          const flare = ctx.createRadialGradient(sx, by - 40, 2, sx, by - 40, 26 * flicker);
+          flare.addColorStop(0, '#FEF08A');
+          flare.addColorStop(0.4, grade.accent);
+          flare.addColorStop(1, 'rgba(245, 158, 11, 0)');
+          ctx.fillStyle = flare;
+          ctx.beginPath();
+          ctx.arc(sx, by - 40, 26 * flicker, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else {
+        // Illuminated animated building window grid
+        const cols = Math.max(2, Math.floor(bw / 16));
+        const rows = Math.max(3, Math.floor(bh / 20));
+        for (let r = 0; r < rows; r++) {
+          for (let c = 0; c < cols; c++) {
+            const hash = Math.sin(i * 31.7 + r * 17.3 + c * 7.1);
+            if (hash > 0.2) {
+              const pulse = 0.45 + 0.35 * Math.sin(timeSec * 1.5 + i + r);
+              ctx.fillStyle = hash > 0.72
+                ? grade.accent
+                : `rgba(226, 232, 240, ${(pulse * 0.5).toFixed(2)})`;
+              ctx.fillRect(bx + 7 + c * ((bw - 14) / cols), by + 10 + r * 16, 6, 4);
+            }
+          }
+        }
+      }
+    }
+
+    // Foreground sweeping light trails along horizon avenue (1.0x parallax)
+    const roadY = horizonY + 12;
+    for (let t = 0; t < 6; t++) {
+      const dir = t % 2 === 0 ? 1 : -1;
+      const laneY = roadY + t * 5;
+      const streakW = 58 + (t % 3) * 34;
+      const sx = (((timeSec * (160 + t * 38) * speed * dir + t * 230) % (w + 200)) + (w + 200)) % (w + 200) - 100;
+      const sGrad = ctx.createLinearGradient(sx, laneY, sx + streakW * dir, laneY);
+      sGrad.addColorStop(0, 'rgba(255,255,255,0)');
+      sGrad.addColorStop(1, dir > 0 ? grade.accent : '#F8FAFC');
+      ctx.strokeStyle = sGrad;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(sx, laneY);
+      ctx.lineTo(sx + streakW * dir, laneY);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // Optional 2.5D floating documentary photo frame on right (when scene has a photo)
+  const hasPhoto = Boolean(primaryImg && primaryImg.complete && primaryImg.naturalWidth > 0);
+  const headlineAreaW = hasPhoto && w > h ? w * 0.52 : w * 0.84;
+
+  if (hasPhoto && primaryImg) {
+    const enterP = easeOutCubic(clamp((progress - 0.05) / 0.22, 0, 1));
+    const cardW = w > h ? w * 0.31 : w * 0.56;
+    const cardH = w > h ? h * 0.38 : h * 0.25;
+    const cardX = w > h ? w * 0.62 - cameraPan * 0.14 : (w - cardW) / 2;
+    const cardY = (w > h ? h * 0.17 : h * 0.32) + Math.sin(timeSec * 1.1) * 5 + (1 - enterP) * 26;
+
+    ctx.save();
+    ctx.globalAlpha = enterP;
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.62)';
+    ctx.shadowBlur = 32;
+    ctx.shadowOffsetY = 14;
+    drawRoundedRectPath(ctx, cardX, cardY, cardW, cardH, 12);
+    ctx.fillStyle = '#090C11';
+    ctx.fill();
+    ctx.restore();
+
+    ctx.save();
+    ctx.globalAlpha = enterP;
+    drawRoundedRectPath(ctx, cardX, cardY, cardW, cardH, 12);
+    ctx.clip();
+    drawCoverImage(ctx, primaryImg, cardX, cardY, cardW, cardH, 1.04 + progress * 0.08, (progress - 0.5) * 0.03, 0, 0.3);
+    ctx.restore();
+
+    ctx.save();
+    ctx.globalAlpha = enterP;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
+    ctx.lineWidth = 1.5;
+    drawRoundedRectPath(ctx, cardX, cardY, cardW, cardH, 12);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Editorial kinetic headline in upper-left/center safe zone
+  const enterH = easeOutCubic(clamp(progress / 0.18, 0, 1));
+  ctx.save();
+  ctx.globalAlpha = enterH;
+  const hSize = Math.round(clamp(Math.min(w, h) * 0.068, 24, 52));
+  ctx.font = `700 ${hSize}px "Bricolage Grotesque", "Plus Jakarta Sans", sans-serif`;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.textAlign = w > h && hasPhoto ? 'left' : 'center';
+  ctx.textBaseline = 'top';
+  ctx.shadowColor = 'rgba(0,0,0,0.6)';
+  ctx.shadowBlur = 18;
+  const hx = w > h && hasPhoto ? w * 0.065 : w * 0.5;
+  const hy = h * 0.16 + (1 - enterH) * 18;
+  const hLines = wrapLines(ctx, cfg.headline, headlineAreaW, 2);
+  hLines.forEach((ln, idx) => {
+    ctx.fillText(ln, hx, hy + idx * hSize * 1.14);
+  });
+  // Animated accent bar beneath headline
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = grade.accent;
+  const barW = Math.min(110, w * 0.14) * enterH;
+  ctx.fillRect(
+    w > h && hasPhoto ? hx : hx - barW / 2,
+    hy + hLines.length * hSize * 1.14 + 10,
+    barW,
+    3.5,
+  );
+  ctx.restore();
+
+  // Progressive animated beat rail above subtitle safe zone
+  drawProgressiveBeatRail(ctx, w, h, cfg.beats, progress, grade.accent, 0.71);
+}
+
+/* ============================================================================
+ * 2. JOURNEY MAP — Animated Topographic Route, Moving Beacon & Milestone Pins
+ * ========================================================================== */
+function renderJourneyMap(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  cfg: StoryMotionConfig,
+  mood: CinematicMood,
+  progress: number,
+  timeSec: number,
+  primaryImg: HTMLImageElement | null,
+) {
+  const grade = getCinematicGrade(mood);
+  const speed = intensityFactor(cfg.intensity);
+  const panX = (progress - 0.5) * w * 0.07 * speed;
+  const panY = Math.sin(progress * Math.PI) * h * -0.025;
+
+  drawStoryBackdrop(ctx, w, h, mood, timeSec, primaryImg, 0.14);
+
+  ctx.save();
+  ctx.translate(-panX, -panY);
+
+  // Subtle cartographic lat/lon grid
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.065)';
+  ctx.lineWidth = 1;
+  const gridStep = Math.max(48, Math.round(Math.min(w, h) * 0.095));
+  for (let gx = -gridStep; gx < w + gridStep * 2; gx += gridStep) {
+    ctx.beginPath();
+    ctx.moveTo(gx, -40);
+    ctx.lineTo(gx, h + 40);
+    ctx.stroke();
+  }
+  for (let gy = -gridStep; gy < h + gridStep * 2; gy += gridStep) {
+    ctx.beginPath();
+    ctx.moveTo(-40, gy);
+    ctx.lineTo(w + 40, gy);
+    ctx.stroke();
+  }
+
+  // Stylized topographic contour rings
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.05)';
+  for (let c = 0; c < 4; c++) {
+    ctx.beginPath();
+    ctx.ellipse(
+      w * (0.28 + c * 0.16),
+      h * (0.44 + (c % 2 === 0 ? -0.06 : 0.07)),
+      w * (0.14 + c * 0.05),
+      h * (0.09 + c * 0.04),
+      0.24 * c,
+      0,
+      Math.PI * 2,
+    );
+    ctx.stroke();
+  }
+
+  // Animated route curve from Origin -> Midpoint -> Destination
+  const p0 = { x: w * 0.16, y: h * 0.56 };
+  const p1 = { x: w * 0.48, y: h * 0.27 };
+  const p2 = { x: w * 0.84, y: h * 0.48 };
+
+  const routePt = (t: number) => {
+    const u = 1 - t;
+    return {
+      x: u * u * p0.x + 2 * u * t * p1.x + t * t * p2.x,
+      y: u * u * p0.y + 2 * u * t * p1.y + t * t * p2.y,
+    };
+  };
+
+  // Faint planned dotted route preview
+  ctx.save();
+  ctx.setLineDash([7, 7]);
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  ctx.moveTo(p0.x, p0.y);
+  ctx.quadraticCurveTo(p1.x, p1.y, p2.x, p2.y);
+  ctx.stroke();
+  ctx.restore();
+
+  // Actively drawn glowing journey path
+  const travelT = easeInOutCubic(clamp(progress / 0.88, 0, 1));
+  const steps = 48;
+  ctx.save();
+  ctx.strokeStyle = grade.accent;
+  ctx.lineWidth = 4;
+  ctx.shadowColor = grade.accent;
+  ctx.shadowBlur = 16;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  for (let s = 0; s <= steps; s++) {
+    const t = (s / steps) * travelT;
+    const pt = routePt(t);
+    if (s === 0) ctx.moveTo(pt.x, pt.y);
+    else ctx.lineTo(pt.x, pt.y);
+  }
+  ctx.stroke();
+  ctx.restore();
+
+  // Origin, Midpoint, Destination pins
+  const midPt = routePt(0.5);
+  const pins = [
+    { pt: p0, label: cfg.routeFrom || cfg.beats[0] || 'Origin', trigger: 0 },
+    { pt: midPt, label: cfg.beats[1] || 'Milestone', trigger: 0.45 },
+    { pt: p2, label: cfg.routeTo || cfg.beats[2] || 'Destination', trigger: 0.82 },
+  ];
+
+  pins.forEach((pin, idx) => {
+    const active = travelT >= pin.trigger;
+    const pop = easeOutBack(clamp((travelT - pin.trigger + 0.12) / 0.18, 0, 1));
+    ctx.save();
+    // Pulsing radar ring on active pin
+    if (active) {
+      const pulse = (timeSec * 1.1 + idx * 0.4) % 1;
+      ctx.strokeStyle = grade.accent;
+      ctx.globalAlpha = (1 - pulse) * 0.65;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(pin.pt.x, pin.pt.y, 10 + pulse * 28, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = active ? 1 : 0.45;
+    ctx.fillStyle = active ? grade.accent : '#64748B';
+    ctx.beginPath();
+    ctx.arc(pin.pt.x, pin.pt.y, 7.5 * Math.max(0.7, pop), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#FFFFFF';
+    ctx.beginPath();
+    ctx.arc(pin.pt.x, pin.pt.y, 3, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Clean pin label tag
+    const lblSize = Math.round(clamp(Math.min(w, h) * 0.025, 12, 18));
+    ctx.font = `700 ${lblSize}px "Plus Jakarta Sans", sans-serif`;
+    const lbl = pin.label.length > 22 ? `${pin.label.slice(0, 21)}…` : pin.label;
+    const tw = ctx.measureText(lbl).width;
+    const lx = clamp(pin.pt.x - tw / 2 - 12, 24, w - tw - 48);
+    const ly = idx === 1 ? pin.pt.y - 44 : pin.pt.y + 18;
+
+    ctx.fillStyle = 'rgba(10, 14, 21, 0.85)';
+    drawRoundedRectPath(ctx, lx, ly, tw + 24, lblSize + 14, 6);
+    ctx.fill();
+    ctx.strokeStyle = active ? grade.accent : 'rgba(255,255,255,0.16)';
+    ctx.lineWidth = 1.2;
+    drawRoundedRectPath(ctx, lx, ly, tw + 24, lblSize + 14, 6);
+    ctx.stroke();
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(lbl, lx + 12, ly + (lblSize + 14) / 2);
+    ctx.restore();
+  });
+
+  // Moving directional travel arrow along the curve
+  const curPt = routePt(travelT);
+  const aheadPt = routePt(Math.min(1, travelT + 0.02));
+  const heading = Math.atan2(aheadPt.y - curPt.y, aheadPt.x - curPt.x);
+  ctx.save();
+  ctx.translate(curPt.x, curPt.y);
+  ctx.rotate(heading);
+  ctx.fillStyle = '#FFFFFF';
+  ctx.shadowColor = grade.accent;
+  ctx.shadowBlur = 14;
+  ctx.beginPath();
+  ctx.moveTo(13, 0);
+  ctx.lineTo(-9, -8);
+  ctx.lineTo(-4, 0);
+  ctx.lineTo(-9, 8);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+
+  ctx.restore();
+
+  // Headline header + progressive beat bar
+  const hEnter = easeOutCubic(clamp(progress / 0.18, 0, 1));
+  ctx.save();
+  ctx.globalAlpha = hEnter;
+  const hSize = Math.round(clamp(Math.min(w, h) * 0.052, 20, 38));
+  ctx.font = `700 ${hSize}px "Bricolage Grotesque", "Plus Jakarta Sans", sans-serif`;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  ctx.fillText(cfg.headline, w * 0.5, h * 0.075, w * 0.78);
+  ctx.restore();
+
+  drawProgressiveBeatRail(ctx, w, h, cfg.beats, progress, grade.accent, 0.72);
+}
+
+/* ============================================================================
+ * 3. GROWTH CURVE — Live Animated Data Trajectory, Rising Bars & Counter
+ * ========================================================================== */
+function animateMetricString(startStr: string | undefined, endStr: string | undefined, t: number): string {
+  const target = (endStr || '').trim();
+  if (!target) return '';
+  const match = target.match(/^([^0-9.-]*)(-?\d[\d,]*(?:\.\d+)?)(.*)$/);
+  if (!match) return target;
+
+  const prefix = match[1];
+  const rawEnd = Number(match[2].replace(/,/g, ''));
+  const suffix = match[3];
+  const hasComma = match[2].includes(',');
+  const decimals = match[2].includes('.') ? match[2].split('.')[1].length : 0;
+
+  let rawStart = 0;
+  if (startStr) {
+    const sm = startStr.match(/-?\d[\d,]*(?:\.\d+)?/);
+    if (sm) rawStart = Number(sm[0].replace(/,/g, ''));
+  }
+
+  const val = lerp(rawStart, rawEnd, easeOutCubic(t));
+  let formatted = decimals > 0 ? val.toFixed(decimals) : Math.round(val).toString();
+  if (hasComma) {
+    const parts = formatted.split('.');
+    parts[0] = Number(parts[0]).toLocaleString('en-US');
+    formatted = parts.join('.');
+  }
+  return `${prefix}${formatted}${suffix}`;
+}
+
+function renderGrowthCurve(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  cfg: StoryMotionConfig,
+  mood: CinematicMood,
+  progress: number,
+  timeSec: number,
+  primaryImg: HTMLImageElement | null,
+) {
+  const grade = getCinematicGrade(mood);
+  drawStoryBackdrop(ctx, w, h, mood, timeSec, primaryImg, 0.14);
+
+  const chartX = w * 0.1;
+  const chartW = w * 0.8;
+  const chartTop = h * 0.28;
+  const chartBottom = h * 0.65;
+  const chartH = chartBottom - chartTop;
+
+  // Horizontal subtle gridlines
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const gy = chartTop + (chartH * i) / 4;
+    ctx.beginPath();
+    ctx.moveTo(chartX, gy);
+    ctx.lineTo(chartX + chartW, gy);
+    ctx.stroke();
+  }
+
+  // Smooth S-curve + exponential surge trajectory
+  const sampleY = (u: number) => {
+    const curve = Math.pow(u, 1.55) * 0.78 + Math.sin(u * Math.PI * 1.5) * 0.06 + u * 0.18;
+    return chartBottom - clamp(curve, 0.04, 0.96) * chartH;
+  };
+
+  const drawProg = easeInOutCubic(clamp(progress / 0.85, 0, 1));
+
+  // Background rising milestone bars
+  const barCount = 8;
+  const barGap = chartW / barCount;
+  for (let i = 0; i < barCount; i++) {
+    const u = (i + 0.5) / barCount;
+    const barEnter = easeOutCubic(clamp((drawProg - u * 0.7) / 0.25, 0, 1));
+    const targetH = (chartBottom - sampleY(u)) * 0.72 * barEnter;
+    const bx = chartX + i * barGap + barGap * 0.22;
+    const bw = barGap * 0.56;
+    const bGrad = ctx.createLinearGradient(0, chartBottom - targetH, 0, chartBottom);
+    bGrad.addColorStop(0, grade.highlightTint);
+    bGrad.addColorStop(1, 'rgba(255, 255, 255, 0.02)');
+    ctx.fillStyle = bGrad;
+    drawRoundedRectPath(ctx, bx, chartBottom - targetH, bw, Math.max(2, targetH), 4);
+    ctx.fill();
+  }
+
+  // Luminous gradient area beneath curve
+  const segs = 56;
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(chartX, chartBottom);
+  let tipX = chartX;
+  let tipY = sampleY(0);
+  for (let s = 0; s <= segs; s++) {
+    const u = (s / segs) * drawProg;
+    const px = chartX + u * chartW;
+    const py = sampleY(u);
+    ctx.lineTo(px, py);
+    tipX = px;
+    tipY = py;
+  }
+  ctx.lineTo(tipX, chartBottom);
+  ctx.closePath();
+  const areaGrad = ctx.createLinearGradient(0, chartTop, 0, chartBottom);
+  areaGrad.addColorStop(0, grade.rayColor);
+  areaGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = areaGrad;
+  ctx.fill();
+
+  // Crisp glowing curve stroke
+  ctx.beginPath();
+  for (let s = 0; s <= segs; s++) {
+    const u = (s / segs) * drawProg;
+    const px = chartX + u * chartW;
+    const py = sampleY(u);
+    if (s === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.strokeStyle = grade.accent;
+  ctx.lineWidth = 4.2;
+  ctx.shadowColor = grade.accent;
+  ctx.shadowBlur = 18;
+  ctx.stroke();
+  ctx.restore();
+
+  // Glowing live tip spark orb
+  const pulse = 1 + Math.sin(timeSec * 8) * 0.16;
+  ctx.save();
+  ctx.fillStyle = grade.accent;
+  ctx.globalAlpha = 0.32;
+  ctx.beginPath();
+  ctx.arc(tipX, tipY, 16 * pulse, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.beginPath();
+  ctx.arc(tipX, tipY, 6, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  // Top-left kinetic headline + top-right live animated counter
+  const hSize = Math.round(clamp(Math.min(w, h) * 0.052, 20, 40));
+  ctx.save();
+  ctx.font = `700 ${hSize}px "Bricolage Grotesque", "Plus Jakarta Sans", sans-serif`;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.fillText(cfg.headline, chartX, h * 0.085, chartW * 0.56);
+
+  const metricText = animateMetricString(cfg.metricStart, cfg.metricEnd || '100%', drawProg);
+  if (metricText) {
+    const mSize = Math.round(clamp(Math.min(w, h) * 0.074, 28, 56));
+    ctx.font = `700 ${mSize}px "Bricolage Grotesque", "Plus Jakarta Sans", sans-serif`;
+    ctx.fillStyle = grade.accent;
+    ctx.textAlign = 'right';
+    ctx.shadowColor = grade.accent;
+    ctx.shadowBlur = 16;
+    ctx.fillText(metricText, chartX + chartW, h * 0.072, chartW * 0.42);
+  }
+  ctx.restore();
+
+  // Axis start/end labels
+  ctx.save();
+  const axSize = Math.round(clamp(Math.min(w, h) * 0.02, 11, 15));
+  ctx.font = `600 ${axSize}px "JetBrains Mono", monospace`;
+  ctx.fillStyle = 'rgba(203, 213, 225, 0.72)';
+  ctx.textBaseline = 'top';
+  if (cfg.metricStart) {
+    ctx.textAlign = 'left';
+    ctx.fillText(cfg.metricStart, chartX, chartBottom + 8);
+  }
+  if (cfg.metricEnd) {
+    ctx.textAlign = 'right';
+    ctx.fillText(cfg.metricEnd, chartX + chartW, chartBottom + 8);
+  }
+  ctx.restore();
+
+  drawProgressiveBeatRail(ctx, w, h, cfg.beats, progress, grade.accent, 0.75);
+}
+
+/* ============================================================================
+ * 4. TIMELINE REEL — Moving Horizontal Chronological Track & Playhead Beam
+ * ========================================================================== */
+function renderTimelineReel(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  cfg: StoryMotionConfig,
+  mood: CinematicMood,
+  progress: number,
+  timeSec: number,
+  primaryImg: HTMLImageElement | null,
+) {
+  const grade = getCinematicGrade(mood);
+  drawStoryBackdrop(ctx, w, h, mood, timeSec, primaryImg, 0.2);
+
+  const beats = cfg.beats.length > 0 ? cfg.beats : ['Chapter One', 'Turning Point', 'Breakthrough'];
+  const trackY = h * 0.56;
+  const centerX = w * 0.5;
+  const spacing = Math.max(240, w * 0.44);
+
+  // Smooth scroll from beat 0 -> final beat centered under the playhead beam
+  const scrollIndex = easeInOutCubic(progress) * Math.max(0, beats.length - 1);
+
+  // Headline at top center
+  const hSize = Math.round(clamp(Math.min(w, h) * 0.052, 20, 40));
+  ctx.save();
+  ctx.font = `700 ${hSize}px "Bricolage Grotesque", "Plus Jakarta Sans", sans-serif`;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  ctx.fillText(cfg.headline, centerX, h * 0.085, w * 0.84);
+  ctx.restore();
+
+  // Horizontal timeline spine + moving ruler ticks
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.2)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(0, trackY);
+  ctx.lineTo(w, trackY);
+  ctx.stroke();
+
+  const tickStep = 32;
+  const tickShift = (scrollIndex * spacing) % tickStep;
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.12)';
+  ctx.lineWidth = 1;
+  for (let tx = -tickShift; tx < w + tickStep; tx += tickStep) {
+    ctx.beginPath();
+    ctx.moveTo(tx, trackY - 7);
+    ctx.lineTo(tx, trackY + 7);
+    ctx.stroke();
+  }
+
+  // Glowing center playhead beam
+  const beamGrad = ctx.createLinearGradient(0, h * 0.19, 0, trackY + 26);
+  beamGrad.addColorStop(0, 'rgba(255,255,255,0)');
+  beamGrad.addColorStop(0.5, grade.accent);
+  beamGrad.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.strokeStyle = beamGrad;
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.moveTo(centerX, h * 0.19);
+  ctx.lineTo(centerX, trackY + 26);
+  ctx.stroke();
+
+  // Gliding milestone cards
+  const cardW = Math.min(w * 0.38, 340);
+  const cardH = Math.min(h * 0.25, 164);
+
+  beats.forEach((beat, idx) => {
+    const rel = idx - scrollIndex;
+    const cx = centerX + rel * spacing;
+    const dist = Math.abs(rel);
+    if (cx + cardW < -60 || cx - cardW > w + 60) return;
+
+    const focus = clamp(1 - dist * 0.85, 0.22, 1);
+    const scale = lerp(0.84, 1.04, focus);
+
+    // Node dot on spine
+    ctx.save();
+    ctx.fillStyle = focus > 0.65 ? grade.accent : '#64748B';
+    ctx.beginPath();
+    ctx.arc(cx, trackY, focus > 0.65 ? 8 : 5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Vertical stem from spine to card
+    ctx.strokeStyle = focus > 0.65 ? grade.accent : 'rgba(255,255,255,0.18)';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(cx, trackY - 8);
+    ctx.lineTo(cx, trackY - 34);
+    ctx.stroke();
+
+    // Card transform
+    ctx.translate(cx, trackY - 34 - (cardH * scale) / 2);
+    ctx.scale(scale, scale);
+    ctx.globalAlpha = focus;
+
+    ctx.fillStyle = focus > 0.65 ? 'rgba(16, 22, 32, 0.92)' : 'rgba(11, 15, 22, 0.78)';
+    drawRoundedRectPath(ctx, -cardW / 2, -cardH / 2, cardW, cardH, 12);
+    ctx.fill();
+
+    ctx.strokeStyle = focus > 0.65 ? grade.accent : 'rgba(255,255,255,0.14)';
+    ctx.lineWidth = focus > 0.65 ? 2 : 1;
+    drawRoundedRectPath(ctx, -cardW / 2, -cardH / 2, cardW, cardH, 12);
+    ctx.stroke();
+
+    // Step label
+    const numSize = Math.round(clamp(cardH * 0.13, 12, 16));
+    ctx.font = `700 ${numSize}px "JetBrains Mono", monospace`;
+    ctx.fillStyle = grade.accent;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText(`BEAT ${String(idx + 1).padStart(2, '0')}`, 0, -cardH / 2 + 16);
+
+    // Beat copy
+    const bSize = Math.round(clamp(cardH * 0.18, 15, 25));
+    ctx.font = `700 ${bSize}px "Bricolage Grotesque", "Plus Jakarta Sans", sans-serif`;
+    ctx.fillStyle = '#FFFFFF';
+    const lines = wrapLines(ctx, beat, cardW - 36, 3);
+    const lh = bSize * 1.22;
+    const sy = -((lines.length - 1) * lh) / 2 + 8;
+    ctx.textBaseline = 'middle';
+    lines.forEach((ln, li) => {
+      ctx.fillText(ln, 0, sy + li * lh);
+    });
+
+    ctx.restore();
+  });
+
+  // Start -> End era caption markers below spine
+  ctx.save();
+  const capSize = Math.round(clamp(Math.min(w, h) * 0.024, 12, 17));
+  ctx.font = `600 ${capSize}px "JetBrains Mono", monospace`;
+  ctx.fillStyle = 'rgba(226, 232, 240, 0.72)';
+  ctx.textBaseline = 'top';
+  if (cfg.metricStart) {
+    ctx.textAlign = 'left';
+    ctx.fillText(cfg.metricStart, w * 0.06, trackY + 24);
+  }
+  if (cfg.metricEnd) {
+    ctx.textAlign = 'right';
+    ctx.fillText(cfg.metricEnd, w * 0.94, trackY + 24);
+  }
+  ctx.restore();
+}
+
+/* ============================================================================
+ * 5. KINETIC BEATS — High-Retention Editorial Motion Typography & Visual Cards
+ * ========================================================================== */
+function renderKineticBeats(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  cfg: StoryMotionConfig,
+  mood: CinematicMood,
+  progress: number,
+  timeSec: number,
+  primaryImg: HTMLImageElement | null,
+) {
+  const grade = getCinematicGrade(mood);
+  const speed = intensityFactor(cfg.intensity);
+  drawStoryBackdrop(ctx, w, h, mood, timeSec, primaryImg, 0.28);
+
+  // Subtle moving geometric editorial frame lines
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.09)';
+  ctx.lineWidth = 1.2;
+  const inset = Math.min(w, h) * 0.055;
+  ctx.strokeRect(inset, inset, w - inset * 2, h * 0.72 - inset);
+  ctx.restore();
+
+  // Animated giant moving kinetic beat centerpiece synchronized to scene progress
+  const beats = cfg.beats.length > 0 ? cfg.beats : [cfg.headline];
+  const rawIdx = progress * beats.length;
+  const activeIdx = Math.min(beats.length - 1, Math.floor(rawIdx));
+  const beatLocal = rawIdx - activeIdx; // 0..1 within current beat
+
+  const enterT = easeOutBack(clamp(beatLocal / 0.24, 0, 1));
+  const exitFade = activeIdx < beats.length - 1 ? 1 - clamp((beatLocal - 0.86) / 0.14, 0, 1) : 1;
+
+  // Top editorial kicker (headline)
+  const kSize = Math.round(clamp(Math.min(w, h) * 0.028, 13, 21));
+  ctx.save();
+  ctx.font = `600 ${kSize}px "Plus Jakarta Sans", sans-serif`;
+  ctx.fillStyle = grade.accent;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  ctx.fillText(cfg.headline.toUpperCase(), w * 0.5, h * 0.12, w * 0.78);
+  ctx.restore();
+
+  // Active kinetic beat statement with smooth scale/drift choreography
+  const activeBeat = beats[activeIdx];
+  const driftX = (beatLocal - 0.5) * 18 * speed;
+  const scale = lerp(0.92, 1.03, enterT) + beatLocal * 0.03;
+
+  ctx.save();
+  ctx.translate(w * 0.5 + driftX, h * 0.41);
+  ctx.scale(scale, scale);
+  ctx.globalAlpha = clamp(enterT, 0, 1) * exitFade;
+
+  const mainSize = Math.round(clamp(Math.min(w, h) * 0.088, 30, 66));
+  ctx.font = `700 ${mainSize}px "Bricolage Grotesque", "Plus Jakarta Sans", sans-serif`;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.7)';
+  ctx.shadowBlur = 24;
+
+  const lines = wrapLines(ctx, activeBeat, w * 0.76, 3);
+  const lh = mainSize * 1.15;
+  const sy = -((lines.length - 1) * lh) / 2;
+  lines.forEach((ln, li) => {
+    ctx.fillText(ln, 0, sy + li * lh);
+  });
+
+  // Animated underline reveal beneath active beat
+  ctx.shadowBlur = 0;
+  const ruleW = Math.min(w * 0.34, 240) * clamp(enterT, 0, 1);
+  ctx.fillStyle = grade.accent;
+  ctx.fillRect(-ruleW / 2, sy + lines.length * lh * 0.55 + 16, ruleW, 4);
+  ctx.restore();
+
+  // Beat indicator segments cleanly positioned above subtitle area
+  const segW = Math.min(64, (w * 0.5) / beats.length);
+  const segGap = 10;
+  const totalSegW = beats.length * segW + (beats.length - 1) * segGap;
+  const startX = (w - totalSegW) / 2;
+  const segY = h * 0.66;
+
+  for (let i = 0; i < beats.length; i++) {
+    const sx = startX + i * (segW + segGap);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
+    drawRoundedRectPath(ctx, sx, segY, segW, 4, 2);
+    ctx.fill();
+
+    if (i < activeIdx) {
+      ctx.fillStyle = grade.accent;
+      drawRoundedRectPath(ctx, sx, segY, segW, 4, 2);
+      ctx.fill();
+    } else if (i === activeIdx) {
+      ctx.fillStyle = grade.accent;
+      drawRoundedRectPath(ctx, sx, segY, Math.max(4, segW * beatLocal), 4, 2);
+      ctx.fill();
+    }
+  }
+}
+
+/* ============================================================================
+ * 6. VERSUS CLASH — Animated Diagonal Showdown / Turning Point
+ * ========================================================================== */
+function renderVersusClash(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  cfg: StoryMotionConfig,
+  mood: CinematicMood,
+  progress: number,
+  timeSec: number,
+  primaryImg: HTMLImageElement | null,
+) {
+  const grade = getCinematicGrade(mood);
+  const enter = easeOutCubic(clamp(progress / 0.24, 0, 1));
+  // During the second half of the scene, the right/breakthrough side expands dynamically
+  const shiftWin = easeInOutCubic(clamp((progress - 0.45) / 0.35, 0, 1));
+  const splitX = lerp(w * 0.5, w * 0.39, shiftWin);
+  const slant = w * 0.065;
+
+  // Left side (challenger / before / old era)
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.lineTo(splitX + slant, 0);
+  ctx.lineTo(splitX - slant, h);
+  ctx.lineTo(0, h);
+  ctx.closePath();
+  ctx.clip();
+
+  const leftGrad = ctx.createLinearGradient(0, 0, splitX + slant, h);
+  leftGrad.addColorStop(0, '#10151F');
+  leftGrad.addColorStop(1, '#1E293B');
+  ctx.fillStyle = leftGrad;
+  ctx.fillRect(0, 0, w, h);
+
+  const leftTitle = cfg.metricStart || cfg.beats[0] || 'BEFORE';
+  const lSize = Math.round(clamp(Math.min(w, h) * 0.066, 22, 48));
+  ctx.font = `700 ${lSize}px "Bricolage Grotesque", "Plus Jakarta Sans", sans-serif`;
+  ctx.fillStyle = 'rgba(226, 232, 240, 0.88)';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const lx = (splitX * 0.5) - (1 - enter) * 60;
+  const lLines = wrapLines(ctx, leftTitle, splitX * 0.78, 2);
+  lLines.forEach((ln, li) => {
+    ctx.fillText(ln, lx, h * 0.42 + (li - (lLines.length - 1) / 2) * lSize * 1.15);
+  });
+  ctx.restore();
+
+  // Right side (vision / breakthrough / winner)
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(splitX + slant, 0);
+  ctx.lineTo(w, 0);
+  ctx.lineTo(w, h);
+  ctx.lineTo(splitX - slant, h);
+  ctx.closePath();
+  ctx.clip();
+
+  if (primaryImg && primaryImg.complete && primaryImg.naturalWidth > 0) {
+    drawCoverImage(ctx, primaryImg, splitX - slant, 0, w - splitX + slant, h, 1.06 + progress * 0.08, 0, 0, 0.28);
+    ctx.fillStyle = 'rgba(9, 12, 18, 0.54)';
+    ctx.fillRect(0, 0, w, h);
+  } else {
+    const rightGrad = ctx.createLinearGradient(splitX, 0, w, h);
+    rightGrad.addColorStop(0, grade.baseMid);
+    rightGrad.addColorStop(1, grade.baseDark);
+    ctx.fillStyle = rightGrad;
+    ctx.fillRect(0, 0, w, h);
+  }
+
+  // Highlight sheen on winning side
+  const sheen = ctx.createRadialGradient(
+    splitX + (w - splitX) * 0.55,
+    h * 0.36,
+    10,
+    splitX + (w - splitX) * 0.55,
+    h * 0.36,
+    w * 0.48,
+  );
+  sheen.addColorStop(0, grade.rayColor);
+  sheen.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = sheen;
+  ctx.fillRect(0, 0, w, h);
+
+  const rightTitle = cfg.metricEnd || cfg.beats[cfg.beats.length - 1] || 'BREAKTHROUGH';
+  const rSize = Math.round(clamp(Math.min(w, h) * (0.072 + shiftWin * 0.012), 24, 54));
+  ctx.font = `700 ${rSize}px "Bricolage Grotesque", "Plus Jakarta Sans", sans-serif`;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.shadowColor = grade.accent;
+  ctx.shadowBlur = 18;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const rx = splitX + (w - splitX) * 0.52 + (1 - enter) * 60;
+  const rLines = wrapLines(ctx, rightTitle, (w - splitX) * 0.78, 2);
+  rLines.forEach((ln, li) => {
+    ctx.fillText(ln, rx, h * 0.42 + (li - (rLines.length - 1) / 2) * rSize * 1.15);
+  });
+  ctx.restore();
+
+  // Animated luminous diagonal clash divider
+  ctx.save();
+  ctx.strokeStyle = grade.accent;
+  ctx.lineWidth = 4;
+  ctx.shadowColor = grade.accent;
+  ctx.shadowBlur = 22;
+  ctx.beginPath();
+  ctx.moveTo(splitX + slant, 0);
+  ctx.lineTo(splitX - slant, h);
+  ctx.stroke();
+
+  // Center VS clash emblem
+  const vsY = h * 0.42;
+  const vsX = splitX + slant * (1 - (vsY / h) * 2);
+  const pulse = 1 + Math.sin(timeSec * 6) * 0.06;
+  ctx.shadowBlur = 0;
+  ctx.translate(vsX, vsY);
+  ctx.scale(pulse * enter, pulse * enter);
+  ctx.fillStyle = '#0B0F16';
+  ctx.beginPath();
+  ctx.arc(0, 0, 26, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = grade.accent;
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+  ctx.font = '700 16px "Bricolage Grotesque", sans-serif';
+  ctx.fillStyle = '#FFFFFF';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('VS', 0, 1);
+  ctx.restore();
+
+  // Top centered context headline
+  ctx.save();
+  const hSize = Math.round(clamp(Math.min(w, h) * 0.036, 15, 26));
+  ctx.font = `700 ${hSize}px "Plus Jakarta Sans", sans-serif`;
+  const htw = Math.min(w * 0.7, ctx.measureText(cfg.headline).width + 36);
+  ctx.fillStyle = 'rgba(9, 12, 18, 0.82)';
+  drawRoundedRectPath(ctx, w * 0.5 - htw / 2, h * 0.065, htw, hSize + 18, 7);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+  ctx.lineWidth = 1;
+  drawRoundedRectPath(ctx, w * 0.5 - htw / 2, h * 0.065, htw, hSize + 18, 7);
+  ctx.stroke();
+  ctx.fillStyle = '#F8FAFC';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(cfg.headline, w * 0.5, h * 0.065 + (hSize + 18) / 2, htw - 20);
+  ctx.restore();
+
+  drawProgressiveBeatRail(ctx, w, h, cfg.beats, progress, grade.accent, 0.72);
+}
+
+/* ============================================================================
+ * 7. PHOTO COLLAGE DRIFT — Multi-Shot 2.5D Moving Documentary Filmstrip
+ * ========================================================================== */
+function renderPhotoCollageDrift(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  cfg: StoryMotionConfig,
+  mood: CinematicMood,
+  progress: number,
+  timeSec: number,
+  scenePhotos: HTMLImageElement[],
+) {
+  const grade = getCinematicGrade(mood);
+  const speed = intensityFactor(cfg.intensity);
+  const leadImg = scenePhotos[0] ?? null;
+
+  drawStoryBackdrop(ctx, w, h, mood, timeSec, leadImg, 0.25);
+
+  // Build 3 moving documentary frames from available real photos (or stylized frames if <3)
+  const frameCount = 3;
+  const baseW = w > h ? w * 0.34 : w * 0.64;
+  const baseH = w > h ? h * 0.44 : h * 0.3;
+  const gap = baseW * 0.18;
+  const totalStrip = frameCount * baseW + (frameCount - 1) * gap;
+  const startOffset = w * 0.5 - baseW * 0.5;
+  const endOffset = w * 0.5 - (totalStrip - baseW * 0.5);
+  const driftX = lerp(startOffset, endOffset, easeInOutCubic(progress));
+
+  // Subtle horizontal cinema filmstrip track bars
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.04)';
+  ctx.fillRect(0, h * 0.17, w, 3);
+  ctx.fillRect(0, h * 0.67, w, 3);
+
+  for (let i = 0; i < frameCount; i++) {
+    const img = scenePhotos[i % Math.max(1, scenePhotos.length)] ?? null;
+    const fx = driftX + i * (baseW + gap);
+    const centerDist = Math.abs(fx + baseW / 2 - w * 0.5) / (w * 0.55);
+    const focus = clamp(1 - centerDist * 0.72, 0.32, 1);
+    const scale = lerp(0.88, 1.05, focus);
+    const tilt = (i - 1) * 0.022 * (1 - focus * 0.6) * speed;
+    const fy = h * 0.41 + Math.sin(timeSec * 0.9 + i * 1.6) * 5;
+
+    ctx.save();
+    ctx.translate(fx + baseW / 2, fy);
+    ctx.rotate(tilt);
+    ctx.scale(scale, scale);
+    ctx.globalAlpha = 0.4 + focus * 0.6;
+
+    // Cinema shadow
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
+    ctx.shadowBlur = 32;
+    ctx.shadowOffsetY = 14;
+    drawRoundedRectPath(ctx, -baseW / 2, -baseH / 2, baseW, baseH, 10);
+    ctx.fillStyle = '#090C11';
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
+
+    // Clipped photo or editorial card inside frame
+    ctx.save();
+    drawRoundedRectPath(ctx, -baseW / 2, -baseH / 2, baseW, baseH, 10);
+    ctx.clip();
+    if (img && img.complete && img.naturalWidth > 0) {
+      drawCoverImage(
+        ctx,
+        img,
+        -baseW / 2,
+        -baseH / 2,
+        baseW,
+        baseH,
+        1.05 + focus * 0.07,
+        (progress - 0.5) * 0.04 * (i % 2 === 0 ? 1 : -1),
+        0,
+        0.32,
+      );
+    } else {
+      const fGrad = ctx.createLinearGradient(-baseW / 2, -baseH / 2, baseW / 2, baseH / 2);
+      fGrad.addColorStop(0, grade.baseMid);
+      fGrad.addColorStop(1, grade.baseDark);
+      ctx.fillStyle = fGrad;
+      ctx.fillRect(-baseW / 2, -baseH / 2, baseW, baseH);
+    }
+
+    // Bottom frame caption scrim
+    const beatText = cfg.beats[i] || cfg.headline;
+    if (beatText) {
+      const capGrad = ctx.createLinearGradient(0, baseH * 0.14, 0, baseH / 2);
+      capGrad.addColorStop(0, 'rgba(0,0,0,0)');
+      capGrad.addColorStop(1, 'rgba(0,0,0,0.85)');
+      ctx.fillStyle = capGrad;
+      ctx.fillRect(-baseW / 2, baseH * 0.14, baseW, baseH * 0.36);
+
+      const cSize = Math.round(clamp(baseW * 0.046, 12, 18));
+      ctx.font = `600 ${cSize}px "Plus Jakarta Sans", sans-serif`;
+      ctx.fillStyle = '#F8FAFC';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText(beatText, -baseW / 2 + 14, baseH / 2 - 12, baseW - 28);
+    }
+    ctx.restore();
+
+    // Crisp frame border highlighted when centered in focus
+    ctx.strokeStyle = focus > 0.72 ? grade.accent : 'rgba(255, 255, 255, 0.2)';
+    ctx.lineWidth = focus > 0.72 ? 2.2 : 1.2;
+    drawRoundedRectPath(ctx, -baseW / 2, -baseH / 2, baseW, baseH, 10);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  // Editorial header at top
+  ctx.save();
+  const hSize = Math.round(clamp(Math.min(w, h) * 0.044, 18, 34));
+  ctx.font = `700 ${hSize}px "Bricolage Grotesque", "Plus Jakarta Sans", sans-serif`;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  ctx.fillText(cfg.headline, w * 0.5, h * 0.068, w * 0.8);
+  ctx.restore();
+}
+
+/* ============================================================================
+ * 8. SPOTLIGHT REVEAL — Investigative Dossier, Highlighter & Evidence Thread
+ * ========================================================================== */
+function renderSpotlightReveal(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  cfg: StoryMotionConfig,
+  mood: CinematicMood,
+  progress: number,
+  timeSec: number,
+  primaryImg: HTMLImageElement | null,
+) {
+  const grade = getCinematicGrade(mood);
+  const speed = intensityFactor(cfg.intensity);
+  const camX = (progress - 0.5) * w * 0.045 * speed;
+  const camY = Math.sin(progress * Math.PI) * h * -0.02;
+
+  drawStoryBackdrop(ctx, w, h, mood, timeSec, primaryImg, 0.12);
+
+  ctx.save();
+  ctx.translate(-camX, -camY);
+
+  // Subtle investigative corkboard / archival dot matrix
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.055)';
+  const dotStep = 36;
+  for (let dx = 20; dx < w + 40; dx += dotStep) {
+    for (let dy = 20; dy < h * 0.76; dy += dotStep) {
+      ctx.fillRect(dx, dy, 1.5, 1.5);
+    }
+  }
+
+  const isWide = w >= h;
+  const docX = isWide ? w * 0.08 : w * 0.08;
+  const docY = isWide ? h * 0.14 : h * 0.11;
+  const docW = isWide ? w * 0.48 : w * 0.84;
+  const docH = isWide ? h * 0.54 : h * 0.34;
+
+  // Archival editorial briefing sheet with animated highlighted beats
+  ctx.save();
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
+  ctx.shadowBlur = 32;
+  ctx.shadowOffsetY = 14;
+  drawRoundedRectPath(ctx, docX, docY, docW, docH, 10);
+  ctx.fillStyle = '#F5F1E8';
+  ctx.fill();
+  ctx.restore();
+
+  // Top editorial rule & headline on archival paper
+  ctx.save();
+  const hSize = Math.round(clamp(docW * 0.058, 17, 30));
+  ctx.font = `700 ${hSize}px "Bricolage Grotesque", "Plus Jakarta Sans", sans-serif`;
+  ctx.fillStyle = '#111827';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.fillText(cfg.headline, docX + 24, docY + 22, docW - 48);
+
+  ctx.fillStyle = '#111827';
+  ctx.fillRect(docX + 24, docY + 26 + hSize + 6, docW - 48, 2);
+
+  // Progressive animated yellow/amber highlighter strokes sweeping across each story beat!
+  const beats = cfg.beats.length > 0 ? cfg.beats : ['Key Evidence', 'Turning Point', 'Outcome'];
+  const bSize = Math.round(clamp(docW * 0.036, 13, 21));
+  ctx.font = `600 ${bSize}px "Plus Jakarta Sans", sans-serif`;
+
+  const rowStartY = docY + 26 + hSize + 24;
+  const rowStep = Math.min(54, (docH - (hSize + 62)) / Math.max(1, beats.length));
+
+  beats.slice(0, 3).forEach((beat, idx) => {
+    const ry = rowStartY + idx * rowStep;
+    const sweepStart = 0.08 + idx * 0.28;
+    const sweepT = easeOutCubic(clamp((progress - sweepStart) / 0.24, 0, 1));
+    const maxW = docW - 56;
+    const measuredW = Math.min(maxW, ctx.measureText(beat).width + 14);
+
+    // Animated highlighter marker sweep
+    if (sweepT > 0.01) {
+      ctx.fillStyle = 'rgba(250, 204, 21, 0.56)';
+      ctx.fillRect(docX + 22, ry - 3, measuredW * sweepT, bSize + 8);
+    }
+
+    ctx.fillStyle = '#1F2937';
+    ctx.fillText(beat, docX + 28, ry, maxW);
+  });
+  ctx.restore();
+
+  // Pinned photo / evidence card on right (or below on vertical) + animated connecting string
+  const cardW = isWide ? w * 0.3 : w * 0.62;
+  const cardH = isWide ? h * 0.44 : h * 0.24;
+  const cardX = isWide ? w * 0.63 : w * 0.2;
+  const cardY = isWide ? h * 0.19 : h * 0.48;
+
+  // Animated crimson/amber thread linking dossier to photo pin
+  const pinA = { x: docX + docW - 22, y: docY + 24 };
+  const pinB = { x: cardX + cardW * 0.5, y: cardY + 12 };
+  const threadT = easeInOutCubic(clamp((progress - 0.12) / 0.3, 0, 1));
+  ctx.save();
+  ctx.strokeStyle = grade.accent;
+  ctx.lineWidth = 2.4;
+  ctx.beginPath();
+  ctx.moveTo(pinA.x, pinA.y);
+  ctx.quadraticCurveTo(
+    (pinA.x + pinB.x) / 2,
+    Math.min(pinA.y, pinB.y) - 24,
+    lerp(pinA.x, pinB.x, threadT),
+    lerp(pinA.y, pinB.y, threadT),
+  );
+  ctx.stroke();
+
+  // Pinned photo polaroid card
+  ctx.translate(cardX + cardW / 2, cardY + cardH / 2);
+  ctx.rotate(0.035);
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.68)';
+  ctx.shadowBlur = 28;
+  ctx.shadowOffsetY = 12;
+  ctx.fillStyle = '#F8FAFC';
+  drawRoundedRectPath(ctx, -cardW / 2, -cardH / 2, cardW, cardH, 6);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+
+  const pad = 10;
+  const photoH = cardH - pad * 2 - 26;
+  ctx.save();
+  drawRoundedRectPath(ctx, -cardW / 2 + pad, -cardH / 2 + pad, cardW - pad * 2, photoH, 3);
+  ctx.clip();
+  if (primaryImg && primaryImg.complete && primaryImg.naturalWidth > 0) {
+    drawCoverImage(ctx, primaryImg, -cardW / 2 + pad, -cardH / 2 + pad, cardW - pad * 2, photoH, 1.05 + progress * 0.08, 0, 0, 0.25);
+  } else {
+    ctx.fillStyle = grade.baseMid;
+    ctx.fillRect(-cardW / 2 + pad, -cardH / 2 + pad, cardW - pad * 2, photoH);
+  }
+  ctx.restore();
+
+  // Polaroid footer stamp
+  ctx.font = '600 12px "JetBrains Mono", monospace';
+  ctx.fillStyle = '#334155';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText((cfg.metricEnd || cfg.headline).slice(0, 26), 0, cardH / 2 - 16);
+  ctx.restore();
+
+  // Red/amber pushpins
+  [pinA, pinB].forEach((p) => {
+    ctx.fillStyle = grade.accent;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 6.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#FFFFFF';
+    ctx.beginPath();
+    ctx.arc(p.x - 1.5, p.y - 1.5, 2, 0, Math.PI * 2);
+    ctx.fill();
+  });
+
+  // Moving investigative spotlight cone drifting smoothly across the evidence desk
+  const spotX = lerp(w * 0.24, w * 0.76, easeInOutCubic(progress));
+  const spotY = h * 0.38 + Math.sin(timeSec * 1.2) * h * 0.05;
+  const spotGrad = ctx.createRadialGradient(spotX, spotY, Math.min(w, h) * 0.08, spotX, spotY, Math.min(w, h) * 0.54);
+  spotGrad.addColorStop(0, 'rgba(255, 248, 225, 0.09)');
+  spotGrad.addColorStop(0.55, 'rgba(0, 0, 0, 0)');
+  spotGrad.addColorStop(1, 'rgba(0, 0, 0, 0.42)');
+  ctx.fillStyle = spotGrad;
+  ctx.fillRect(-w * 0.1, -h * 0.1, w * 1.2, h * 1.2);
+
+  ctx.restore();
+}
+
+/**
+ * Main entry point: renders any Moving Visual Storytelling scene at crisp 60fps.
+ */
+export function renderStoryMotionScene(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  scene: SceneItem,
+  progress: number,
+  localTime: number,
+  imageCache: Map<string, HTMLImageElement>,
+) {
+  const cfg = inferStoryMotionConfig(scene);
+  const mood: CinematicMood = scene.cinematicMood || 'teal-amber';
+  const clampedProgress = clamp(progress, 0, 1);
+
+  // Gather primary photo + up to 4 loaded candidate photos for multi-shot templates
+  const scenePhotos: HTMLImageElement[] = [];
+  const seen = new Set<string>();
+  const tryAdd = (url?: string) => {
+    if (!url || seen.has(url)) return;
+    seen.add(url);
+    const img = imageCache.get(url);
+    if (img && img.complete && img.naturalWidth > 0) {
+      scenePhotos.push(img);
+    }
+  };
+  tryAdd(scene.selectedPhotoUrl);
+  for (const cand of scene.photoCandidates || []) {
+    tryAdd(cand.proxyUrl);
+    if (scenePhotos.length >= 4) break;
+  }
+  const primaryImg = scenePhotos[0] ?? null;
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, width, height);
+  ctx.clip();
+
+  switch (cfg.template) {
+    case 'journey-map':
+      renderJourneyMap(ctx, width, height, cfg, mood, clampedProgress, localTime, primaryImg);
+      break;
+    case 'growth-curve':
+      renderGrowthCurve(ctx, width, height, cfg, mood, clampedProgress, localTime, primaryImg);
+      break;
+    case 'timeline-reel':
+      renderTimelineReel(ctx, width, height, cfg, mood, clampedProgress, localTime, primaryImg);
+      break;
+    case 'kinetic-beats':
+      renderKineticBeats(ctx, width, height, cfg, mood, clampedProgress, localTime, primaryImg);
+      break;
+    case 'versus-clash':
+      renderVersusClash(ctx, width, height, cfg, mood, clampedProgress, localTime, primaryImg);
+      break;
+    case 'photo-collage-drift':
+      renderPhotoCollageDrift(ctx, width, height, cfg, mood, clampedProgress, localTime, scenePhotos);
+      break;
+    case 'spotlight-reveal':
+      renderSpotlightReveal(ctx, width, height, cfg, mood, clampedProgress, localTime, primaryImg);
+      break;
+    case 'parallax-diorama':
+    default:
+      renderParallaxDiorama(ctx, width, height, cfg, mood, clampedProgress, localTime, primaryImg);
+      break;
+  }
+
+  ctx.restore();
+}

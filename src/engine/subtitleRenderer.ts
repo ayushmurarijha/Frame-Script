@@ -1,0 +1,278 @@
+import type { SubtitleSettings, WordTiming } from '../types/video';
+import { computeFallbackWordTimings } from './subtitleSync';
+
+interface SubtitleCue {
+  words: WordTiming[];
+  startSec: number;
+  endSec: number;
+}
+
+export function buildTimedSubtitleCues(
+  timings: WordTiming[],
+  wordsPerCue: number,
+): SubtitleCue[] {
+  if (timings.length === 0) return [];
+
+  const maxPerCue = Math.max(2, wordsPerCue);
+  const cues: SubtitleCue[] = [];
+  let bucket: WordTiming[] = [];
+
+  for (let i = 0; i < timings.length; i++) {
+    const item = timings[i];
+    bucket.push(item);
+
+    const endsSentence = /[.!?।]["'”’)]*$/.test(item.word.trim());
+    const nextItem = timings[i + 1];
+    const hasLongGapAfter = nextItem ? nextItem.startSec - item.endSec >= 0.24 : false;
+
+    const shouldBreak =
+      bucket.length >= maxPerCue ||
+      (endsSentence && bucket.length >= Math.min(2, maxPerCue)) ||
+      (hasLongGapAfter && bucket.length >= Math.max(2, Math.floor(maxPerCue * 0.6)));
+
+    if (shouldBreak) {
+      cues.push({
+        words: bucket,
+        startSec: bucket[0].startSec,
+        endSec: bucket[bucket.length - 1].endSec,
+      });
+      bucket = [];
+    }
+  }
+
+  if (bucket.length > 0) {
+    cues.push({
+      words: bucket,
+      startSec: bucket[0].startSec,
+      endSec: bucket[bucket.length - 1].endSec,
+    });
+  }
+
+  return cues;
+}
+
+function drawRoundedBox(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+) {
+  const rad = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rad);
+  ctx.arcTo(x + w, y + h, x, y + h, rad);
+  ctx.arcTo(x, y + h, x, y, rad);
+  ctx.arcTo(x, y, x + w, y, rad);
+  ctx.closePath();
+}
+
+export function renderSubtitles(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  text: string,
+  localTimeSec: number,
+  sceneDurationSec: number,
+  settings: SubtitleSettings,
+  isLightBackdrop: boolean,
+  wordTimings?: WordTiming[],
+) {
+  if (settings.preset === 'off' || !text.trim()) return;
+
+  const rawWords = text.trim().split(/\s+/).filter(Boolean);
+  if (rawWords.length === 0) return;
+
+  // Use exact audio-locked wordTimings when available and word count matches; otherwise compute syllable fallback
+  const resolvedTimings =
+    wordTimings && wordTimings.length === rawWords.length
+      ? wordTimings.map((t, idx) => ({ ...t, word: rawWords[idx] }))
+      : computeFallbackWordTimings(text, sceneDurationSec);
+
+  const cues = buildTimedSubtitleCues(resolvedTimings, settings.wordsPerCue);
+  if (cues.length === 0) return;
+
+  const offsetSec = (settings.syncOffsetMs ?? 0) / 1000;
+  const effectiveTime = Math.max(0, localTimeSec + offsetSec);
+
+  // Pick the cue currently being spoken (hold previous cue across silent pauses until right before next cue speaks)
+  let activeCue = cues[0];
+  for (let i = 0; i < cues.length; i++) {
+    const cue = cues[i];
+    const nextCue = cues[i + 1];
+    const cueEndBoundary = nextCue
+      ? Math.max(cue.endSec, nextCue.startSec - 0.06)
+      : Infinity;
+    if (effectiveTime <= cueEndBoundary) {
+      activeCue = cue;
+      break;
+    }
+    activeCue = cue;
+  }
+
+  // Pick active word inside the cue without early overlap
+  let activeWordIdx = -1;
+  for (let i = 0; i < activeCue.words.length; i++) {
+    const w = activeCue.words[i];
+    const nextW = activeCue.words[i + 1];
+    const wordEnd = nextW ? Math.max(w.endSec, nextW.startSec - 0.02) : w.endSec + 0.14;
+    if (effectiveTime >= w.startSec - 0.02 && effectiveTime <= wordEnd) {
+      activeWordIdx = i;
+      break;
+    }
+  }
+  if (activeWordIdx === -1 && effectiveTime >= activeCue.startSec) {
+    // Hold last spoken word during a brief pause at the end of the cue
+    activeWordIdx = activeCue.words.length - 1;
+  }
+
+  const baseDim = Math.min(width, height);
+  const isVertical = height > width;
+  const sizeMul = settings.size === 'small' ? 0.044 : settings.size === 'large' ? 0.068 : 0.055;
+  let fontSize = Math.round(Math.max(20, baseDim * sizeMul));
+
+  const fontWeight =
+    settings.preset === 'creator-pop'
+      ? 700
+      : settings.preset === 'cinema-classic'
+        ? 500
+        : 600;
+  const fontFamily =
+    settings.preset === 'creator-pop'
+      ? '"Bricolage Grotesque", "Plus Jakarta Sans", sans-serif'
+      : '"Plus Jakarta Sans", sans-serif';
+
+  ctx.save();
+  ctx.font = `${fontWeight} ${fontSize}px ${fontFamily}`;
+  ctx.textBaseline = 'middle';
+
+  const maxLineWidth = isVertical ? width * 0.80 : width * 0.84;
+  const displayWords = activeCue.words.map((w, idx) => ({
+    ...w,
+    label: settings.uppercase ? w.word.toUpperCase() : w.word,
+    isActive: idx === activeWordIdx,
+  }));
+
+  // Auto-downscale fontSize if any single word exceeds maxLineWidth so long terms never clip off-screen
+  const longestWordW = Math.max(
+    0,
+    ...displayWords.map((w) => ctx.measureText(w.label).width),
+  );
+  if (longestWordW > maxLineWidth && longestWordW > 0) {
+    fontSize = Math.max(16, Math.floor(fontSize * (maxLineWidth / longestWordW) * 0.94));
+    ctx.font = `${fontWeight} ${fontSize}px ${fontFamily}`;
+  }
+
+  // Wrap active cue into 1-2 balanced lines
+  const lines: Array<typeof displayWords> = [];
+  let currentLine: typeof displayWords = [];
+  let currentWidth = 0;
+  const spaceW = ctx.measureText(' ').width;
+
+  for (const w of displayWords) {
+    const ww = ctx.measureText(w.label).width;
+    if (currentLine.length > 0 && currentWidth + spaceW + ww > maxLineWidth) {
+      lines.push(currentLine);
+      currentLine = [w];
+      currentWidth = ww;
+    } else {
+      currentWidth += (currentLine.length > 0 ? spaceW : 0) + ww;
+      currentLine.push(w);
+    }
+  }
+  if (currentLine.length > 0) lines.push(currentLine);
+
+  const lineHeight = fontSize * 1.32;
+  const totalBlockH = lines.length * lineHeight;
+
+  // Enforce YouTube Shorts / Reels safe zone on 9:16 so platform bottom UI never obscures captions
+  let anchorY = isVertical ? height * 0.77 : height * 0.86;
+  if (settings.position === 'top') anchorY = isVertical ? height * 0.16 : height * 0.14;
+  else if (settings.position === 'middle') anchorY = height * 0.5;
+
+  const startY = anchorY - totalBlockH / 2 + lineHeight / 2;
+
+  // Compute max line width for broadcast box
+  const lineWidths = lines.map((ln) => {
+    const joined = ln.map((w) => w.label).join(' ');
+    return ctx.measureText(joined).width;
+  });
+  const widest = Math.max(...lineWidths, 80);
+
+  if (settings.preset === 'broadcast-box') {
+    const padX = fontSize * 0.7;
+    const padY = fontSize * 0.38;
+    ctx.fillStyle = 'rgba(11, 13, 18, 0.84)';
+    drawRoundedBox(
+      ctx,
+      width / 2 - widest / 2 - padX,
+      startY - lineHeight / 2 - padY,
+      widest + padX * 2,
+      totalBlockH + padY * 2,
+      10,
+    );
+    ctx.fill();
+  }
+
+  // Render each line word by word so active word highlight is pixel-accurate
+  lines.forEach((ln, lineIdx) => {
+    const lw = lineWidths[lineIdx];
+    let x = width / 2 - lw / 2;
+    const y = startY + lineIdx * lineHeight;
+
+    ln.forEach((word, wIdx) => {
+      const wordW = ctx.measureText(word.label).width;
+      const highlight = settings.highlightActiveWord && word.isActive;
+
+      if (settings.preset === 'creator-pop') {
+        ctx.save();
+        if (highlight) {
+          // Subtle pill highlight behind active word or vibrant accent fill
+          ctx.translate(x + wordW / 2, y);
+          ctx.scale(1.07, 1.07);
+          ctx.translate(-(x + wordW / 2), -y);
+        }
+        ctx.lineWidth = Math.max(5, fontSize * 0.16);
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.92)';
+        ctx.lineJoin = 'round';
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
+        ctx.shadowBlur = 12;
+        ctx.shadowOffsetY = 3;
+        ctx.strokeText(word.label, x, y);
+        ctx.shadowBlur = 0;
+        ctx.shadowOffsetY = 0;
+        ctx.fillStyle = highlight ? settings.accentColor : '#FFFFFF';
+        ctx.fillText(word.label, x, y);
+        ctx.restore();
+      } else if (settings.preset === 'broadcast-box') {
+        ctx.fillStyle = highlight ? settings.accentColor : '#F8FAFC';
+        ctx.fillText(word.label, x, y);
+      } else if (settings.preset === 'cinema-classic') {
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.85)';
+        ctx.shadowBlur = 14;
+        ctx.shadowOffsetY = 2;
+        ctx.fillStyle = highlight ? settings.accentColor : '#FBF9F5';
+        ctx.fillText(word.label, x, y);
+        ctx.shadowBlur = 0;
+        ctx.shadowOffsetY = 0;
+      } else if (settings.preset === 'minimal-ink') {
+        if (isLightBackdrop) {
+          ctx.fillStyle = highlight ? settings.accentColor : '#15171C';
+          ctx.fillText(word.label, x, y);
+        } else {
+          ctx.shadowColor = 'rgba(0, 0, 0, 0.7)';
+          ctx.shadowBlur = 10;
+          ctx.fillStyle = highlight ? settings.accentColor : '#F4F6F8';
+          ctx.fillText(word.label, x, y);
+          ctx.shadowBlur = 0;
+        }
+      }
+
+      x += wordW + (wIdx < ln.length - 1 ? spaceW : 0);
+    });
+  });
+
+  ctx.restore();
+}

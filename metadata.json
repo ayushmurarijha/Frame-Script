@@ -1,0 +1,6 @@
+{
+  "name": "FrameScript Studio",
+  "description": "Generate narrated videos from any script using celebrity photography, animated stickman scenes, synchronized subtitles, and background music.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

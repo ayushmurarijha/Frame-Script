@@ -1,0 +1,326 @@
+import { useState } from 'react';
+import { Check, Copy, Image as ImageIcon, Loader2, RefreshCw, Sparkles } from 'lucide-react';
+import type { SceneItem, VisualStylePresetId, YouTubeKitResult } from '../types/video';
+import { parseJsonResponse } from '../utils/apiClient';
+
+interface YouTubeKitPanelProps {
+  title: string;
+  script: string;
+  visualStylePreset: VisualStylePresetId;
+  customStylePrompt: string;
+  scenes: SceneItem[];
+  youtubeKit: YouTubeKitResult | null;
+  onChangeYoutubeKit: (next: YouTubeKitResult) => void;
+  onApplyTitle: (newTitle: string) => void;
+  onLog?: (stage: string, message: string, level?: 'info' | 'success' | 'warn' | 'error') => void;
+}
+
+export function YouTubeKitPanel({
+  title,
+  script,
+  visualStylePreset,
+  customStylePrompt,
+  scenes,
+  youtubeKit,
+  onChangeYoutubeKit,
+  onApplyTitle,
+  onLog,
+}: YouTubeKitPanelProps) {
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [isGeneratingThumb, setIsGeneratingThumb] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const handleCopy = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1500);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const handleGenerateKit = async () => {
+    if (scenes.length === 0 && script.trim().length < 10) return;
+    setIsGenerating(true);
+    setError(null);
+    onLog?.('YouTube Kit', 'Generating clickable titles, exact chapters, description, and tags...');
+    try {
+      const resp = await fetch('/api/youtube-kit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title,
+          script,
+          visualStylePreset,
+          scenes: scenes.map((s) => ({
+            narration: s.narration,
+            photoCaption: s.photoCaption,
+            headline: s.storyMotion?.headline || '',
+            duration: s.duration,
+          })),
+        }),
+      });
+      const data = await parseJsonResponse<YouTubeKitResult & { error?: string }>(resp);
+      if (!resp.ok) {
+        throw new Error(data.error || 'Could not build YouTube upload kit.');
+      }
+      onChangeYoutubeKit({
+        ...data,
+        thumbnailPreviewUrl: youtubeKit?.thumbnailPreviewUrl,
+      });
+      onLog?.(
+        'YouTube Kit',
+        `Generated ${data.titles.length} title ideas and ${data.chapters.length} synced chapters.`,
+        'success',
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed generating YouTube kit.';
+      setError(msg);
+      onLog?.('YouTube Kit', msg, 'error');
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  const handleGenerateThumbnail = async () => {
+    if (!youtubeKit?.thumbnailPrompt) return;
+    setIsGeneratingThumb(true);
+    setError(null);
+    try {
+      const resp = await fetch('/api/ai-art', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: youtubeKit.thumbnailPrompt,
+          visualStylePreset,
+          customStylePrompt,
+          aspectRatio: '16:9',
+          fallbackQuery: scenes[0]?.brollQuery || scenes[0]?.celebrityName || title,
+          mode: 'broll',
+        }),
+      });
+      const data = await parseJsonResponse<{
+        imageUrl?: string;
+        fallbackReason?: string;
+        error?: string;
+      }>(resp);
+      if (!resp.ok) {
+        throw new Error(data.error || 'Thumbnail generation failed.');
+      }
+      if (data.imageUrl) {
+        onChangeYoutubeKit({
+          ...youtubeKit,
+          thumbnailPreviewUrl: data.imageUrl,
+        });
+        onLog?.(
+          'Thumbnail',
+          data.fallbackReason || 'Generated 16:9 thumbnail preview.',
+          data.fallbackReason ? 'warn' : 'success',
+        );
+      } else {
+        setError('No thumbnail visual returned for this prompt. Try refining the prompt.');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Thumbnail generation failed.';
+      setError(msg);
+    } finally {
+      setIsGeneratingThumb(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-5 p-5">
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <h2 className="font-display text-base font-semibold text-white">YouTube Upload Kit</h2>
+          <p className="text-xs text-[#8B93A1] mt-0.5">
+            Clickable titles, exact scene-synced chapters, SEO description, tags, and 16:9 thumbnail prompt.
+          </p>
+        </div>
+      </div>
+
+      <button
+        type="button"
+        onClick={() => void handleGenerateKit()}
+        disabled={isGenerating || (scenes.length === 0 && script.trim().length < 10)}
+        className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-md bg-[#E85D2A] hover:bg-[#D45020] disabled:opacity-45 text-xs font-semibold text-white transition-colors"
+      >
+        {isGenerating ? (
+          <>
+            <Loader2 className="w-4 h-4 animate-spin" />
+            <span>Building Upload Kit...</span>
+          </>
+        ) : (
+          <>
+            <Sparkles className="w-4 h-4" />
+            <span>{youtubeKit ? 'Refresh Upload Kit' : 'Generate Upload Kit'}</span>
+          </>
+        )}
+      </button>
+
+      {error && (
+        <div
+          role="alert"
+          className="px-3 py-2 rounded-md border border-red-500/30 bg-red-500/10 text-xs text-red-200"
+        >
+          {error}
+        </div>
+      )}
+
+      {!youtubeKit ? (
+        <div className="text-xs text-[#6B7280] leading-relaxed border border-white/[0.06] bg-[#101318] rounded-md p-3.5">
+          Generate scenes first, then click <strong>Generate Upload Kit</strong> to lock chapter
+          timestamps to your exact rendered scene durations.
+        </div>
+      ) : (
+        <div className="flex flex-col gap-5">
+          {/* 3 Clickable Titles */}
+          <div className="flex flex-col gap-2">
+            <div className="text-xs font-medium text-[#9CA3AF]">Title Options</div>
+            <div className="flex flex-col gap-1.5">
+              {youtubeKit.titles.map((opt, idx) => (
+                <div
+                  key={idx}
+                  className="flex items-center justify-between gap-2 p-2.5 rounded-md border border-white/[0.08] bg-[#101318]"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onApplyTitle(opt)}
+                    className="flex-1 min-w-0 text-left text-xs font-medium text-[#E5E7EB] hover:text-white transition-colors"
+                    title="Click to apply as project title"
+                  >
+                    {opt}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopy(`title-${idx}`, opt)}
+                    aria-label={`Copy title ${idx + 1}`}
+                    className="p-1 text-[#8B93A1] hover:text-white shrink-0"
+                  >
+                    {copiedKey === `title-${idx}` ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-400" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Description + Exact Chapters */}
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-[#9CA3AF]">
+                Description &amp; Synced Chapters ({youtubeKit.chapters.length})
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleCopy('desc', youtubeKit.description)}
+                className="inline-flex items-center gap-1 text-xs text-[#F59E0B] hover:text-[#FBBF24]"
+              >
+                {copiedKey === 'desc' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{copiedKey === 'desc' ? 'Copied' : 'Copy'}</span>
+              </button>
+            </div>
+            <textarea
+              rows={7}
+              value={youtubeKit.description}
+              onChange={(e) => onChangeYoutubeKit({ ...youtubeKit, description: e.target.value })}
+              className="w-full px-3 py-2 text-xs leading-relaxed bg-[#0E1013] border border-white/[0.1] rounded-md text-[#E5E7EB] focus:outline-none focus:border-[#E85D2A] resize-y"
+            />
+          </div>
+
+          {/* SEO Tags */}
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-[#9CA3AF]">YouTube Tags</span>
+              <button
+                type="button"
+                onClick={() => void handleCopy('tags', youtubeKit.tags.join(', '))}
+                className="inline-flex items-center gap-1 text-xs text-[#F59E0B] hover:text-[#FBBF24]"
+              >
+                {copiedKey === 'tags' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{copiedKey === 'tags' ? 'Copied' : 'Copy All'}</span>
+              </button>
+            </div>
+            <textarea
+              rows={3}
+              value={youtubeKit.tags.join(', ')}
+              onChange={(e) =>
+                onChangeYoutubeKit({
+                  ...youtubeKit,
+                  tags: e.target.value
+                    .split(',')
+                    .map((t) => t.trim())
+                    .filter(Boolean),
+                })
+              }
+              className="w-full px-3 py-2 text-xs leading-relaxed bg-[#0E1013] border border-white/[0.1] rounded-md text-[#D1D5DB] focus:outline-none focus:border-[#E85D2A] resize-none"
+            />
+          </div>
+
+          {/* 16:9 Thumbnail Concept & Generator */}
+          <div className="border-t border-white/[0.08] pt-4 flex flex-col gap-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-[#9CA3AF]">16:9 Thumbnail Prompt</span>
+              <button
+                type="button"
+                onClick={() => void handleCopy('thumb', youtubeKit.thumbnailPrompt)}
+                className="inline-flex items-center gap-1 text-xs text-[#8B93A1] hover:text-white"
+              >
+                {copiedKey === 'thumb' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>Copy</span>
+              </button>
+            </div>
+            <textarea
+              rows={3}
+              value={youtubeKit.thumbnailPrompt}
+              onChange={(e) =>
+                onChangeYoutubeKit({ ...youtubeKit, thumbnailPrompt: e.target.value })
+              }
+              className="w-full px-3 py-2 text-xs leading-relaxed bg-[#0E1013] border border-white/[0.1] rounded-md text-[#E5E7EB] focus:outline-none focus:border-[#E85D2A] resize-none"
+            />
+
+            <button
+              type="button"
+              onClick={() => void handleGenerateThumbnail()}
+              disabled={isGeneratingThumb}
+              className="w-full inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-md border border-white/[0.12] bg-[#1D2129] hover:bg-[#252B36] disabled:opacity-45 text-xs font-medium text-white transition-colors"
+            >
+              {isGeneratingThumb ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>Creating 16:9 Preview...</span>
+                </>
+              ) : youtubeKit.thumbnailPreviewUrl ? (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Regenerate Thumbnail Visual</span>
+                </>
+              ) : (
+                <>
+                  <ImageIcon className="w-3.5 h-3.5" />
+                  <span>Generate 16:9 Thumbnail Visual</span>
+                </>
+              )}
+            </button>
+
+            {youtubeKit.thumbnailPreviewUrl && (
+              <div className="relative rounded-md overflow-hidden border border-white/[0.1] bg-black">
+                <img
+                  src={youtubeKit.thumbnailPreviewUrl}
+                  alt="Thumbnail preview"
+                  referrerPolicy="no-referrer"
+                  className="w-full aspect-video object-cover"
+                />
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

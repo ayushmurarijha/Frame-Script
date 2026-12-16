@@ -1,0 +1,1781 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Download, Film, Loader2, Terminal } from 'lucide-react';
+import { AudioPanel } from './components/AudioPanel';
+import { DebugLogDrawer } from './components/DebugLogDrawer';
+import { SceneInspector } from './components/SceneInspector';
+import { ScriptPanel } from './components/ScriptPanel';
+import { SubtitlePanel } from './components/SubtitlePanel';
+import { TimelineStrip } from './components/TimelineStrip';
+import { VideoMonitor } from './components/VideoMonitor';
+import { YouTubeKitPanel } from './components/YouTubeKitPanel';
+import {
+  DEFAULT_AUDIO_SETTINGS,
+  DEFAULT_NARRATOR_SETTINGS,
+  DEFAULT_SUBTITLE_SETTINGS,
+  getNarratorAvatarImageUrl,
+  getNarratorPresetById,
+  getRecommendedAvatarForPersona,
+  SAMPLE_SCRIPTS,
+  VOICE_PERSONAS,
+} from './data/sampleScripts';
+import { StudioAudioController } from './engine/audioPlaybackController';
+import { exportProjectWithFfmpeg } from './engine/ffmpegExporter';
+import {
+  composeBackgroundMusic,
+  decodeBase64Audio,
+  sliceAudioBufferIntoScenes,
+} from './engine/musicComposer';
+import { computeWordTimingsFromAudio, trimAudioBufferSilence } from './engine/subtitleSync';
+import {
+  buildSrtSubtitles,
+  type ExportResult,
+  exportProjectToVideo,
+} from './engine/videoExporter';
+import {
+  ApiResponseError,
+  parseJsonResponse,
+  splitScriptIntoChapters,
+} from './utils/apiClient';
+import { parseUniversalScript } from './utils/scriptParser';
+import type {
+  AspectRatio,
+  AudioSettings,
+  DebugLogEntry,
+  ExportResolution,
+  MusicMood,
+  NarratorAvatarSettings,
+  SceneItem,
+  StoryboardApiResponse,
+  SubtitleSettings,
+  TranscriptChunk,
+  VisualMix,
+  VisualStylePresetId,
+  VoiceName,
+  WordTiming,
+  YouTubeKitResult,
+} from './types/video';
+
+type InspectorTab = 'script' | 'scene' | 'subtitles' | 'audio' | 'publish';
+
+const STORAGE_KEY = 'framescript_studio_prefs_v2';
+
+interface StoredPrefs {
+  title?: string;
+  script?: string;
+  aspectRatio?: AspectRatio;
+  visualMix?: VisualMix;
+  visualStylePreset?: VisualStylePresetId;
+  customStylePrompt?: string;
+  exportResolution?: ExportResolution;
+  subtitles?: SubtitleSettings;
+  audio?: Partial<AudioSettings>;
+  narrator?: Partial<NarratorAvatarSettings>;
+}
+
+function loadPrefs(): StoredPrefs {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return {};
+    return JSON.parse(raw) as StoredPrefs;
+  } catch {
+    return {};
+  }
+}
+
+function makeSceneId(): string {
+  return `scene_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+export default function App() {
+  const initialPrefs = useMemo(() => loadPrefs(), []);
+
+  const [activeTab, setActiveTab] = useState<InspectorTab>('script');
+  const [title, setTitle] = useState(initialPrefs.title || SAMPLE_SCRIPTS[0].label);
+  const [script, setScript] = useState(initialPrefs.script || SAMPLE_SCRIPTS[0].script);
+  const [aspectRatio, setAspectRatio] = useState<AspectRatio>(
+    initialPrefs.aspectRatio || '16:9',
+  );
+  const [visualMix, setVisualMix] = useState<VisualMix>(initialPrefs.visualMix || 'balanced');
+  const [visualStylePreset, setVisualStylePreset] = useState<VisualStylePresetId>(
+    initialPrefs.visualStylePreset || 'auto',
+  );
+  const [customStylePrompt, setCustomStylePrompt] = useState(
+    initialPrefs.customStylePrompt || '',
+  );
+  const [exportResolution, setExportResolution] = useState<ExportResolution>(
+    initialPrefs.exportResolution || '1080p',
+  );
+  const [subtitles, setSubtitles] = useState<SubtitleSettings>({
+    ...DEFAULT_SUBTITLE_SETTINGS,
+    ...(initialPrefs.subtitles ?? {}),
+  });
+  const [audio, setAudio] = useState<AudioSettings>({
+    ...DEFAULT_AUDIO_SETTINGS,
+    ...(initialPrefs.audio ?? {}),
+    customMusicName: null,
+  });
+  const [narrator, setNarrator] = useState<NarratorAvatarSettings>(() => {
+    const merged: NarratorAvatarSettings = {
+      ...DEFAULT_NARRATOR_SETTINGS,
+      ...(initialPrefs.narrator ?? {}),
+    };
+    if (merged.presetId === 'custom' && !merged.customImageUrl) {
+      merged.presetId = DEFAULT_NARRATOR_SETTINGS.presetId;
+    }
+    return merged;
+  });
+
+  const [scenes, setScenes] = useState<SceneItem[]>([]);
+  const [selectedSceneId, setSelectedSceneId] = useState<string | null>(null);
+  const [youtubeKit, setYoutubeKit] = useState<YouTubeKitResult | null>(null);
+  const [debugDrawerOpen, setDebugDrawerOpen] = useState(false);
+  const [debugLogs, setDebugLogs] = useState<DebugLogEntry[]>([]);
+
+  const addDebugLog = useCallback(
+    (stage: string, message: string, level: DebugLogEntry['level'] = 'info') => {
+      const now = new Date();
+      const timestamp = now.toTimeString().slice(0, 8);
+      const entry: DebugLogEntry = {
+        id: `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        timestamp,
+        stage,
+        message,
+        level,
+      };
+      setDebugLogs((prev) => [entry, ...prev].slice(0, 120));
+    },
+    [],
+  );
+
+  // Playback state
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [muted, setMuted] = useState(false);
+  const [renderTick, setRenderTick] = useState(0);
+
+  // Async workflow state
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [generationStep, setGenerationStep] = useState('');
+  const [generationError, setGenerationError] = useState<string | null>(null);
+  const [isGeneratingVoices, setIsGeneratingVoices] = useState(false);
+  const [voiceProgressLabel, setVoiceProgressLabel] = useState('');
+  const generationAbortRef = useRef<AbortController | null>(null);
+
+  // Music audition state
+  const [isPreviewingMusic, setIsPreviewingMusic] = useState(false);
+  const musicPreviewRef = useRef<{ ctx: AudioContext; source: AudioBufferSourceNode } | null>(
+    null,
+  );
+
+  // Video Export state
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState(0);
+  const [exportLabel, setExportLabel] = useState('');
+  const [exportResult, setExportResult] = useState<ExportResult | null>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
+
+  // Media caches (CORS-safe images, decoded WAV voiceovers, stereo music AudioBuffer)
+  const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const voiceBuffersRef = useRef<Map<string, AudioBuffer>>(new Map());
+  const musicBufferRef = useRef<AudioBuffer | null>(null);
+  const customMusicBufferRef = useRef<AudioBuffer | null>(null);
+  const audioControllerRef = useRef<StudioAudioController | null>(null);
+
+  // Save preferences locally
+  useEffect(() => {
+    try {
+      const payload: StoredPrefs = {
+        title,
+        script,
+        aspectRatio,
+        visualMix,
+        visualStylePreset,
+        customStylePrompt,
+        exportResolution,
+        subtitles,
+        audio: {
+          voicePersonaId: audio.voicePersonaId,
+          voiceName: audio.voiceName,
+          voiceStyle: audio.voiceStyle,
+          voiceVolume: audio.voiceVolume,
+          musicMood: audio.musicMood,
+          musicVolume: audio.musicVolume,
+          autoDucking: audio.autoDucking,
+          trimDeadAir: audio.trimDeadAir,
+          sfxEnabled: audio.sfxEnabled,
+          sfxVolume: audio.sfxVolume,
+        },
+        narrator: {
+          ...narrator,
+          // Keep localStorage under quota if user uploaded a large custom data URL
+          customImageUrl:
+            narrator.customImageUrl && narrator.customImageUrl.length < 350_000
+              ? narrator.customImageUrl
+              : '',
+        },
+      };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore quota errors
+    }
+  }, [
+    title,
+    script,
+    aspectRatio,
+    visualMix,
+    visualStylePreset,
+    customStylePrompt,
+    exportResolution,
+    subtitles,
+    audio,
+    narrator,
+  ]);
+
+  // Initialize & dispose StudioAudioController
+  useEffect(() => {
+    const ctrl = new StudioAudioController();
+    audioControllerRef.current = ctrl;
+    return () => {
+      ctrl.dispose();
+      if (musicPreviewRef.current) {
+        try {
+          musicPreviewRef.current.source.stop();
+          void musicPreviewRef.current.ctx.close();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, []);
+
+  // Total duration
+  const totalDuration = useMemo(
+    () => scenes.reduce((sum, s) => sum + Math.max(0.5, s.duration), 0),
+    [scenes],
+  );
+
+  // Preload all scene photos with crossOrigin="anonymous" and automatic candidate fallback on load error
+  const loadingImageUrlsRef = useRef<Set<string>>(new Set());
+  const failedImageUrlsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const preloadUrl = (url: string, sceneId: string, isPrimary: boolean) => {
+      if (!url) return;
+      if (imageCacheRef.current.has(url) || loadingImageUrlsRef.current.has(url)) return;
+
+      if (failedImageUrlsRef.current.has(url)) {
+        if (isPrimary) {
+          const scene = scenes.find((s) => s.id === sceneId);
+          const nextWorking = scene?.photoCandidates.find(
+            (c) => c.proxyUrl !== url && !failedImageUrlsRef.current.has(c.proxyUrl),
+          );
+          if (nextWorking) {
+            setScenes((prev) =>
+              prev.map((s) =>
+                s.id === sceneId && s.selectedPhotoUrl === url
+                  ? { ...s, selectedPhotoUrl: nextWorking.proxyUrl }
+                  : s,
+              ),
+            );
+          }
+        }
+        return;
+      }
+
+      loadingImageUrlsRef.current.add(url);
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        loadingImageUrlsRef.current.delete(url);
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+          imageCacheRef.current.set(url, img);
+          setRenderTick((n) => n + 1);
+        }
+      };
+      img.onerror = () => {
+        loadingImageUrlsRef.current.delete(url);
+        failedImageUrlsRef.current.add(url);
+        if (isPrimary) {
+          // Automatically switch scene to the next working candidate photo if available
+          setScenes((prev) =>
+            prev.map((s) => {
+              if (s.selectedPhotoUrl !== url) return s;
+              const fallback = s.photoCandidates.find(
+                (c) => c.proxyUrl !== url && !failedImageUrlsRef.current.has(c.proxyUrl),
+              );
+              return fallback ? { ...s, selectedPhotoUrl: fallback.proxyUrl } : s;
+            }),
+          );
+        }
+      };
+      img.src = url;
+    };
+
+    scenes.forEach((scene) => {
+      if (scene.selectedPhotoUrl) {
+        preloadUrl(scene.selectedPhotoUrl, scene.id, true);
+      }
+      // For Moving Visual Storytelling (multi-photo drift / collages), preload up to 3 candidate shots
+      if (scene.visualType === 'motion-story' && scene.photoCandidates.length > 1) {
+        scene.photoCandidates.slice(0, 3).forEach((cand) => {
+          if (cand.proxyUrl && cand.proxyUrl !== scene.selectedPhotoUrl) {
+            preloadUrl(cand.proxyUrl, scene.id, false);
+          }
+        });
+      }
+    });
+  }, [scenes]);
+
+  // Preload active Narrator Avatar portrait into imageCache so canvas preview & export render it immediately
+  useEffect(() => {
+    if (!narrator.enabled) return;
+    const avatarUrl = getNarratorAvatarImageUrl(narrator);
+    if (!avatarUrl || imageCacheRef.current.has(avatarUrl)) return;
+
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+        imageCacheRef.current.set(avatarUrl, img);
+        setRenderTick((n) => n + 1);
+      }
+    };
+    img.src = avatarUrl;
+  }, [narrator]);
+
+  // Compose cached seamless 8-bar looping soundtrack whenever mood changes (scales to any video length)
+  useEffect(() => {
+    if (customMusicBufferRef.current) {
+      musicBufferRef.current = customMusicBufferRef.current;
+      return;
+    }
+    let cancelled = false;
+    void composeBackgroundMusic(audio.musicMood).then((buf) => {
+      if (!cancelled) {
+        musicBufferRef.current = buf;
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [audio.musicMood, audio.customMusicName]);
+
+  // Helper: find scene start time
+  const getSceneStartTime = useCallback(
+    (sceneId: string) => {
+      let elapsed = 0;
+      for (const s of scenes) {
+        if (s.id === sceneId) return elapsed;
+        elapsed += Math.max(0.5, s.duration);
+      }
+      return 0;
+    },
+    [scenes],
+  );
+
+  // Active scene at current playhead
+  const activePlayheadSceneId = useMemo(() => {
+    if (scenes.length === 0) return null;
+    let elapsed = 0;
+    for (const s of scenes) {
+      const dur = Math.max(0.5, s.duration);
+      if (currentTime < elapsed + dur) return s.id;
+      elapsed += dur;
+    }
+    return scenes[scenes.length - 1].id;
+  }, [scenes, currentTime]);
+
+  const stopPlayback = useCallback(() => {
+    audioControllerRef.current?.stop();
+    setIsPlaying(false);
+  }, []);
+
+  const stopMusicPreview = useCallback(() => {
+    if (musicPreviewRef.current) {
+      try {
+        musicPreviewRef.current.source.stop();
+        void musicPreviewRef.current.ctx.close();
+      } catch {
+        // ignore
+      }
+      musicPreviewRef.current = null;
+    }
+    setIsPreviewingMusic(false);
+  }, []);
+
+  const startPlaybackFrom = useCallback(
+    async (offset: number) => {
+      if (scenes.length === 0) return;
+      stopMusicPreview();
+      const safeStart = offset >= totalDuration - 0.1 ? 0 : Math.max(0, offset);
+      setCurrentTime(safeStart);
+
+      // Ensure background music buffer exists before starting
+      if (!musicBufferRef.current && audio.musicMood !== 'none' && !customMusicBufferRef.current) {
+        musicBufferRef.current = await composeBackgroundMusic(
+          audio.musicMood,
+          Math.max(18, totalDuration + 4),
+        );
+      }
+
+      await audioControllerRef.current?.playFrom(
+        safeStart,
+        scenes,
+        voiceBuffersRef.current,
+        musicBufferRef.current,
+        audio,
+        muted,
+      );
+      setIsPlaying(true);
+    },
+    [scenes, totalDuration, audio, muted, stopMusicPreview],
+  );
+
+  // Animation loop when playing
+  useEffect(() => {
+    if (!isPlaying) return;
+    let rafId = 0;
+    const step = () => {
+      const ctrl = audioControllerRef.current;
+      if (!ctrl || !ctrl.isPlaying()) return;
+      const t = ctrl.getCurrentTime();
+      if (t >= totalDuration - 0.03) {
+        setCurrentTime(totalDuration);
+        ctrl.stop();
+        setIsPlaying(false);
+        return;
+      }
+      setCurrentTime(t);
+      rafId = requestAnimationFrame(step);
+    };
+    rafId = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, totalDuration]);
+
+  // Spacebar shortcut for play/pause
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== 'Space') return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON') return;
+      if (scenes.length === 0) return;
+      e.preventDefault();
+      if (isPlaying) {
+        stopPlayback();
+      } else {
+        void startPlaybackFrom(currentTime);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [scenes.length, isPlaying, currentTime, stopPlayback, startPlaybackFrom]);
+
+  // Generate voiceover for a single scene via /api/tts
+  const generateSceneVoiceover = useCallback(
+    async (
+      sceneId: string,
+      text: string,
+      voiceName: VoiceName,
+      voiceStyle: string,
+      trimDeadAir = true,
+    ) => {
+      if (!text.trim()) return;
+      setScenes((prev) =>
+        prev.map((s) =>
+          s.id === sceneId ? { ...s, audioStatus: 'generating', audioError: undefined } : s,
+        ),
+      );
+      try {
+        const resp = await fetch('/api/tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text: text.trim(),
+            voiceName,
+            style: voiceStyle,
+            trimDeadAir,
+          }),
+        });
+        const data = await parseJsonResponse<{
+          audioBase64?: string;
+          transcriptChunks?: TranscriptChunk[];
+          error?: string;
+        }>(resp);
+        if (!resp.ok || !data.audioBase64) {
+          throw new Error(data.error || 'Voiceover generation failed.');
+        }
+
+        const ctx = audioControllerRef.current?.ensureContext() ?? new AudioContext();
+        // Server already trims leading/trailing silence and aligns transcriptChunks to the trimmed WAV
+        const decoded = await decodeBase64Audio(ctx, data.audioBase64);
+        voiceBuffersRef.current.set(sceneId, decoded);
+
+        const exactDuration = Number(Math.max(1.0, decoded.duration).toFixed(2));
+        setScenes((prev) =>
+          prev.map((s) =>
+            s.id === sceneId
+              ? {
+                  ...s,
+                  duration: exactDuration,
+                  audioBase64: data.audioBase64,
+                  audioStatus: 'ready',
+                  audioError: undefined,
+                  transcriptChunks: data.transcriptChunks,
+                  wordTimings: computeWordTimingsFromAudio(
+                    decoded,
+                    s.subtitleText || s.narration || text,
+                    data.transcriptChunks,
+                  ),
+                }
+              : s,
+          ),
+        );
+        addDebugLog('Voice TTS', `Re-recorded scene voice (${exactDuration.toFixed(1)}s).`, 'success');
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Voiceover generation error.';
+        addDebugLog('Voice TTS', message, 'error');
+        setScenes((prev) =>
+          prev.map((s) =>
+            s.id === sceneId
+              ? { ...s, audioStatus: 'error', audioError: message }
+              : s,
+          ),
+        );
+      }
+    },
+    [addDebugLog],
+  );
+
+  const handleCancelGeneration = useCallback(() => {
+    generationAbortRef.current?.abort();
+  }, []);
+
+  // Generate voiceovers in waves of 6 scenes per HTTP call so long 40-100+ scene videos
+  // stream live progress, never time out, preserve completed waves, and can be resumed.
+  const generateBatchVoiceovers = useCallback(
+    async (
+      targetScenes: SceneItem[],
+      voiceName: VoiceName,
+      voiceStyle: string,
+      options?: { onlyMissing?: boolean; trimDeadAir?: boolean; signal?: AbortSignal },
+    ): Promise<number> => {
+      const onlyMissing = options?.onlyMissing ?? false;
+      const trimDeadAir = options?.trimDeadAir ?? true;
+      const signal = options?.signal;
+
+      const validScenes = targetScenes.filter((s) => {
+        if (s.narration.trim().length === 0) return false;
+        if (onlyMissing && s.audioStatus === 'ready' && voiceBuffersRef.current.has(s.id)) {
+          return false;
+        }
+        return true;
+      });
+
+      if (validScenes.length === 0) {
+        return targetScenes.reduce((sum, s) => sum + s.duration, 0);
+      }
+
+      const WAVE_SIZE = 6;
+      const ctx = audioControllerRef.current?.ensureContext() ?? new AudioContext();
+      const updatedDurations = new Map<string, number>();
+      let completedCount = 0;
+      let consecutiveFailures = 0;
+      let lastError: string | null = null;
+
+      addDebugLog(
+        'Voice Synthesis',
+        `Synthesizing ${validScenes.length} scene voiceovers (${voiceName}, dead-air trimmer ${trimDeadAir ? 'ON' : 'OFF'}).`,
+      );
+
+      for (let start = 0; start < validScenes.length; start += WAVE_SIZE) {
+        if (signal?.aborted) break;
+
+        const waveScenes = validScenes.slice(start, start + WAVE_SIZE);
+        const waveIds = new Set(waveScenes.map((s) => s.id));
+        const waveEnd = Math.min(validScenes.length, start + waveScenes.length);
+        const progressText =
+          validScenes.length > WAVE_SIZE
+            ? `Recording voiceover (${start + 1}–${waveEnd} of ${validScenes.length} scenes)...`
+            : `Recording voiceover (${validScenes.length} scenes)...`;
+
+        setGenerationStep(progressText);
+        setVoiceProgressLabel(progressText);
+        setScenes((prev) =>
+          prev.map((s) =>
+            waveIds.has(s.id) ? { ...s, audioStatus: 'generating', audioError: undefined } : s,
+          ),
+        );
+
+        try {
+          type BatchTtsResponse = {
+            sceneClips?: Array<{
+              sceneIndex: number;
+              audioBase64: string;
+              mimeType: string;
+              durationSec: number;
+              transcriptChunks?: TranscriptChunk[];
+            }>;
+            chunks?: Array<{
+              sceneIndices: number[];
+              audioBase64: string;
+              mimeType: string;
+              durationSec: number;
+            }>;
+            audioBase64?: string;
+            error?: string;
+            retryAfterSeconds?: number;
+          };
+
+          const fetchBatchWave = async (): Promise<{ resp: Response; data: BatchTtsResponse }> => {
+            const resp = await fetch('/api/tts/batch', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              signal,
+              body: JSON.stringify({
+                segments: waveScenes.map((s) => s.narration.trim()),
+                voiceName,
+                style: voiceStyle,
+                trimDeadAir,
+              }),
+            });
+            const data = await parseJsonResponse<BatchTtsResponse>(resp);
+            return { resp, data };
+          };
+
+          let resp: Response;
+          let data: BatchTtsResponse;
+          try {
+            ({ resp, data } = await fetchBatchWave());
+          } catch (firstWaveErr) {
+            if (
+              firstWaveErr instanceof ApiResponseError &&
+              firstWaveErr.isTransientGateway &&
+              !signal?.aborted
+            ) {
+              await new Promise((r) => setTimeout(r, 2000));
+              ({ resp, data } = await fetchBatchWave());
+            } else {
+              throw firstWaveErr;
+            }
+          }
+
+          const waveDurationMap = new Map<string, number>();
+          const waveTimingMap = new Map<string, WordTiming[]>();
+          const waveTranscriptMap = new Map<string, TranscriptChunk[] | undefined>();
+
+          if (resp.ok && data.sceneClips && data.sceneClips.length > 0) {
+            // Exact per-scene server-trimmed clips + real-time model transcript timestamps — 0ms drift!
+            for (const clip of data.sceneClips) {
+              const sc = waveScenes[clip.sceneIndex];
+              if (!sc || !clip.audioBase64) continue;
+              const decoded = await decodeBase64Audio(ctx, clip.audioBase64);
+              voiceBuffersRef.current.set(sc.id, decoded);
+              const exactDur = Number(Math.max(1.0, decoded.duration).toFixed(2));
+              waveDurationMap.set(sc.id, exactDur);
+              updatedDurations.set(sc.id, exactDur);
+              waveTranscriptMap.set(sc.id, clip.transcriptChunks);
+              waveTimingMap.set(
+                sc.id,
+                computeWordTimingsFromAudio(
+                  decoded,
+                  sc.subtitleText || sc.narration,
+                  clip.transcriptChunks,
+                ),
+              );
+            }
+          } else {
+            const chunks =
+              data.chunks && data.chunks.length > 0
+                ? data.chunks
+                : data.audioBase64
+                  ? [
+                      {
+                        sceneIndices: waveScenes.map((_, i) => i),
+                        audioBase64: data.audioBase64,
+                        mimeType: 'audio/wav',
+                        durationSec: 0,
+                      },
+                    ]
+                  : [];
+
+            if (!resp.ok || chunks.length === 0) {
+              throw new Error(data.error || 'Voiceover generation failed.');
+            }
+
+            for (const chunk of chunks) {
+              const chunkScenes = chunk.sceneIndices
+                .map((idx) => waveScenes[idx])
+                .filter((s): s is SceneItem => Boolean(s));
+              if (chunkScenes.length === 0) continue;
+
+              const decodedChunk = await decodeBase64Audio(ctx, chunk.audioBase64);
+              const slices = sliceAudioBufferIntoScenes(
+                ctx,
+                decodedChunk,
+                chunkScenes.map((s) => s.narration),
+              );
+
+              chunkScenes.forEach((sc, localIdx) => {
+                const rawBuf = slices[localIdx];
+                if (rawBuf) {
+                  const buf = trimAudioBufferSilence(ctx, rawBuf);
+                  voiceBuffersRef.current.set(sc.id, buf);
+                  const exactDur = Number(Math.max(1.0, buf.duration).toFixed(2));
+                  waveDurationMap.set(sc.id, exactDur);
+                  updatedDurations.set(sc.id, exactDur);
+                  waveTimingMap.set(
+                    sc.id,
+                    computeWordTimingsFromAudio(buf, sc.subtitleText || sc.narration),
+                  );
+                }
+              });
+            }
+          }
+
+          if (signal?.aborted) break;
+
+          completedCount += waveDurationMap.size;
+          consecutiveFailures = 0;
+
+          setScenes((prev) =>
+            prev.map((s) => {
+              if (!waveIds.has(s.id)) return s;
+              const hasBuf = voiceBuffersRef.current.has(s.id);
+              return {
+                ...s,
+                duration: waveDurationMap.get(s.id) ?? s.duration,
+                transcriptChunks: waveTranscriptMap.get(s.id) ?? s.transcriptChunks,
+                wordTimings: waveTimingMap.get(s.id) ?? s.wordTimings,
+                audioStatus: hasBuf ? 'ready' : 'error',
+                audioError: hasBuf
+                  ? undefined
+                  : 'Voiceover segment missing; click Generate Missing Voices.',
+              };
+            }),
+          );
+        } catch (err) {
+          if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+            setScenes((prev) =>
+              prev.map((s) =>
+                waveIds.has(s.id) && s.audioStatus === 'generating'
+                  ? { ...s, audioStatus: voiceBuffersRef.current.has(s.id) ? 'ready' : 'idle' }
+                  : s,
+              ),
+            );
+            break;
+          }
+
+          const message = err instanceof Error ? err.message : 'Voiceover generation error.';
+          lastError = message;
+          consecutiveFailures++;
+
+          setScenes((prev) =>
+            prev.map((s) =>
+              waveIds.has(s.id) ? { ...s, audioStatus: 'error', audioError: message } : s,
+            ),
+          );
+
+          const isFatalQuota = /quota|429|api key|403|permission/i.test(message);
+          if (isFatalQuota || consecutiveFailures >= 2) {
+            break;
+          }
+        }
+      }
+
+      if (lastError && !signal?.aborted) {
+        addDebugLog('Voice Synthesis', lastError, 'error');
+        const suffix =
+          completedCount > 0
+            ? ` (${completedCount} of ${validScenes.length} scenes saved — use "Generate Missing Voices" to finish the rest.)`
+            : '';
+        setGenerationError(`${lastError}${suffix}`);
+      } else if (!signal?.aborted) {
+        addDebugLog('Voice Synthesis', `Completed ${completedCount} scene voiceovers.`, 'success');
+      }
+
+      return targetScenes.reduce(
+        (sum, s) => sum + (updatedDurations.get(s.id) ?? s.duration),
+        0,
+      );
+    },
+    [addDebugLog],
+  );
+
+  // Full end-to-end generation: Screenplay Parse -> Multi-Chapter Storyboard + Visuals -> Wave Voiceovers + Music
+  const handleGenerateVideo = async () => {
+    const parsed = parseUniversalScript(script);
+    if (parsed.spokenScript.trim().length < 8) return;
+
+    stopPlayback();
+    stopMusicPreview();
+    setYoutubeKit(null);
+
+    const controller = new AbortController();
+    generationAbortRef.current = controller;
+
+    if (parsed.strippedCueCount > 0) {
+      addDebugLog(
+        'Script Parser',
+        `Stripped ${parsed.strippedCueCount} screenplay cues from spoken audio and queued them as visual scene directions.`,
+      );
+    }
+
+    const chapters = splitScriptIntoChapters(parsed.spokenScript, 320);
+    addDebugLog(
+      'Storyboard',
+      `Directing ${chapters.length} script chapter(s) · Style: ${visualStylePreset} · Ratio: ${aspectRatio}.`,
+    );
+
+    setIsGenerating(true);
+    setGenerationError(null);
+    setGenerationStep(
+      chapters.length > 1
+        ? `Directing chapter 1 of ${chapters.length} & fetching visuals...`
+        : 'Directing scenes & fetching visuals...',
+    );
+
+    try {
+      const allNewScenes: SceneItem[] = [];
+      let resolvedTitle = '';
+      let resolvedSuggestedVoiceStyle = '';
+      let resolvedSuggestedMusicMood = '';
+
+      voiceBuffersRef.current.clear();
+
+      for (let chIdx = 0; chIdx < chapters.length; chIdx++) {
+        if (controller.signal.aborted) break;
+
+        if (chIdx > 0) {
+          setGenerationStep(
+            `Directing chapter ${chIdx + 1} of ${chapters.length} & fetching visuals...`,
+          );
+          await new Promise((r) => setTimeout(r, 450));
+        }
+
+        const requestChapter = async (): Promise<StoryboardApiResponse & { error?: string }> => {
+          const resp = await fetch('/api/storyboard', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              script: chapters[chIdx],
+              visualMix,
+              visualStylePreset,
+              customStylePrompt,
+              parsedCues: parsed.visualCues,
+              aspectRatio,
+              chapterIndex: chIdx,
+              totalChapters: chapters.length,
+            }),
+          });
+          const data = await parseJsonResponse<StoryboardApiResponse & { error?: string }>(resp);
+          if (!resp.ok) {
+            throw new ApiResponseError(
+              data.error || 'Failed to generate storyboard.',
+              resp.status,
+              resp.status === 502 || resp.status === 503 || resp.status === 504,
+            );
+          }
+          return data;
+        };
+
+        let chapterData: (StoryboardApiResponse & { error?: string }) | null = null;
+        const transientRetryDelaysMs = [2500, 5000, 8000];
+        for (let attemptIdx = 0; attemptIdx <= transientRetryDelaysMs.length; attemptIdx++) {
+          try {
+            chapterData = await requestChapter();
+            break;
+          } catch (attemptErr) {
+            const canRetry =
+              attemptIdx < transientRetryDelaysMs.length &&
+              attemptErr instanceof ApiResponseError &&
+              attemptErr.isTransientGateway &&
+              !controller.signal.aborted;
+            if (!canRetry) {
+              throw attemptErr;
+            }
+            const waitMs = transientRetryDelaysMs[attemptIdx];
+            setGenerationStep(
+              chapters.length > 1
+                ? `Busy — retrying chapter ${chIdx + 1} of ${chapters.length} (${attemptIdx + 2}/${transientRetryDelaysMs.length + 1})...`
+                : `Busy — retrying automatically (${attemptIdx + 2}/${transientRetryDelaysMs.length + 1})...`,
+            );
+            await new Promise((r) => setTimeout(r, waitMs));
+          }
+        }
+        if (!chapterData) {
+          throw new Error('Failed to generate storyboard chapter.');
+        }
+
+        if (chIdx === 0) {
+          if (chapterData.title) resolvedTitle = chapterData.title;
+          if (chapterData.suggestedVoiceStyle) {
+            resolvedSuggestedVoiceStyle = chapterData.suggestedVoiceStyle;
+          }
+          if (chapterData.suggestedMusicMood) {
+            resolvedSuggestedMusicMood = chapterData.suggestedMusicMood;
+          }
+        }
+
+        const chapterScenes: SceneItem[] = (chapterData.scenes ?? []).map((s) => ({
+          id: makeSceneId(),
+          narration: s.narration,
+          subtitleText: s.subtitleText || s.narration,
+          visualType: s.visualType,
+          celebrityName: s.celebrityName || '',
+          brollQuery: s.brollQuery || '',
+          aiPrompt: s.aiPrompt || '',
+          imageSource: s.imageSource,
+          photoCaption: s.photoCaption || s.celebrityName || '',
+          selectedPhotoUrl: s.selectedPhotoUrl || '',
+          photoCandidates: s.photoCandidates ?? [],
+          stickman: s.stickman,
+          cameraMotion: s.cameraMotion || 'ken-burns',
+          bgTheme: s.bgTheme || 'cinema-noir',
+          cinematicMood: s.cinematicMood || 'teal-amber',
+          calloutStat: s.calloutStat || '',
+          transition: s.transition || 'crossfade',
+          storyMotion: s.storyMotion,
+          duration: Math.max(aspectRatio === '9:16' ? 2.1 : 2.5, Number(s.estimatedDuration) || 4.0),
+          audioStatus: 'idle',
+        }));
+
+        if (chapterScenes.length > 0) {
+          allNewScenes.push(...chapterScenes);
+          setScenes([...allNewScenes]);
+          if (allNewScenes.length === chapterScenes.length) {
+            setSelectedSceneId(allNewScenes[0].id);
+            setCurrentTime(0);
+            if (resolvedTitle) setTitle(resolvedTitle);
+          }
+        }
+      }
+
+      if (controller.signal.aborted) {
+        return;
+      }
+
+      if (allNewScenes.length === 0) {
+        throw new Error('No scenes were generated from this script. Try adding more detail.');
+      }
+
+      addDebugLog(
+        'Storyboard',
+        `Built ${allNewScenes.length} scenes across ${chapters.length} chapter(s).`,
+        'success',
+      );
+
+      if (resolvedTitle) setTitle(resolvedTitle);
+      const activeStyle =
+        audio.voiceStyle.trim() || resolvedSuggestedVoiceStyle || VOICE_PERSONAS[0].style;
+      const activeMood = (audio.musicMood || resolvedSuggestedMusicMood || 'desi-beat') as MusicMood;
+
+      setIsGeneratingVoices(true);
+      await generateBatchVoiceovers(allNewScenes, audio.voiceName, activeStyle, {
+        trimDeadAir: audio.trimDeadAir !== false,
+        signal: controller.signal,
+      });
+
+      if (!controller.signal.aborted && !customMusicBufferRef.current && activeMood !== 'none') {
+        setGenerationStep('Composing background soundtrack...');
+        musicBufferRef.current = await composeBackgroundMusic(activeMood);
+      }
+
+      if (!controller.signal.aborted) {
+        setActiveTab('scene');
+      }
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        const msg = err instanceof Error ? err.message : 'Something went wrong.';
+        addDebugLog('Storyboard', msg, 'error');
+        setGenerationError(msg);
+      }
+    } finally {
+      setIsGenerating(false);
+      setIsGeneratingVoices(false);
+      setGenerationStep('');
+      setVoiceProgressLabel('');
+      generationAbortRef.current = null;
+    }
+  };
+
+  const handleRegenerateAllVoices = async () => {
+    if (scenes.length === 0) return;
+    stopPlayback();
+    setGenerationError(null);
+    const controller = new AbortController();
+    generationAbortRef.current = controller;
+    setIsGeneratingVoices(true);
+    try {
+      setVoiceProgressLabel(`Recording voiceover (${scenes.length} scenes)...`);
+      await generateBatchVoiceovers(scenes, audio.voiceName, audio.voiceStyle, {
+        onlyMissing: false,
+        trimDeadAir: audio.trimDeadAir !== false,
+        signal: controller.signal,
+      });
+    } finally {
+      setIsGeneratingVoices(false);
+      setVoiceProgressLabel('');
+      setGenerationStep('');
+      generationAbortRef.current = null;
+    }
+  };
+
+  const handleGenerateMissingVoices = async () => {
+    if (scenes.length === 0) return;
+    stopPlayback();
+    setGenerationError(null);
+    const controller = new AbortController();
+    generationAbortRef.current = controller;
+    setIsGeneratingVoices(true);
+    try {
+      await generateBatchVoiceovers(scenes, audio.voiceName, audio.voiceStyle, {
+        onlyMissing: true,
+        trimDeadAir: audio.trimDeadAir !== false,
+        signal: controller.signal,
+      });
+    } finally {
+      setIsGeneratingVoices(false);
+      setVoiceProgressLabel('');
+      setGenerationStep('');
+      generationAbortRef.current = null;
+    }
+  };
+
+  const handleDownloadSrt = useCallback(() => {
+    if (scenes.length === 0) return;
+    const srtContent = buildSrtSubtitles(scenes, subtitles);
+    const blob = new Blob([srtContent], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const slug = (title || 'framescript-video')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/(^-|-$)/g, '');
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${slug || 'framescript-video'}.srt`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }, [scenes, subtitles, title]);
+
+  const handleUploadCustomVoiceover = async (file: File) => {
+    if (scenes.length === 0) return;
+    stopPlayback();
+    setGenerationError(null);
+    try {
+      const arrayBuf = await file.arrayBuffer();
+      const ctx = audioControllerRef.current?.ensureContext() ?? new AudioContext();
+      const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+      const slices = sliceAudioBufferIntoScenes(
+        ctx,
+        decoded,
+        scenes.map((s) => s.narration || 'scene'),
+      );
+      const durationMap = new Map<string, number>();
+      const timingMap = new Map<string, WordTiming[]>();
+      scenes.forEach((sc, idx) => {
+        const rawBuf = slices[idx];
+        if (rawBuf) {
+          const buf = trimAudioBufferSilence(ctx, rawBuf);
+          voiceBuffersRef.current.set(sc.id, buf);
+          durationMap.set(sc.id, Number(Math.max(1.0, buf.duration).toFixed(2)));
+          timingMap.set(
+            sc.id,
+            computeWordTimingsFromAudio(buf, sc.subtitleText || sc.narration),
+          );
+        }
+      });
+      setScenes((prev) =>
+        prev.map((s) => ({
+          ...s,
+          duration: durationMap.get(s.id) ?? s.duration,
+          wordTimings: timingMap.get(s.id) ?? s.wordTimings,
+          audioStatus: voiceBuffersRef.current.has(s.id) ? 'ready' : s.audioStatus,
+          audioError: undefined,
+        })),
+      );
+    } catch {
+      setGenerationError('Could not decode the uploaded voiceover file. Please try an MP3 or WAV file.');
+    }
+  };
+
+  const handleToggleMusicPreview = async () => {
+    if (isPreviewingMusic) {
+      stopMusicPreview();
+      return;
+    }
+    stopPlayback();
+    let buf = customMusicBufferRef.current || musicBufferRef.current;
+    if (!buf && audio.musicMood !== 'none') {
+      buf = await composeBackgroundMusic(audio.musicMood, 20);
+      musicBufferRef.current = buf;
+    }
+    if (!buf) return;
+
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const ctx = new AudioCtx();
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.loop = true;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(Math.max(0.25, audio.musicVolume), ctx.currentTime);
+    src.connect(gain);
+    gain.connect(ctx.destination);
+    src.start();
+    musicPreviewRef.current = { ctx, source: src };
+    setIsPreviewingMusic(true);
+  };
+
+  const handleUploadCustomMusic = async (file: File) => {
+    try {
+      const arrayBuf = await file.arrayBuffer();
+      const ctx = audioControllerRef.current?.ensureContext() ?? new AudioContext();
+      const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+      customMusicBufferRef.current = decoded;
+      musicBufferRef.current = decoded;
+      setAudio((prev) => ({ ...prev, customMusicName: file.name }));
+    } catch {
+      setGenerationError('Could not decode the uploaded audio file. Please try an MP3 or WAV file.');
+    }
+  };
+
+  const handleClearCustomMusic = () => {
+    customMusicBufferRef.current = null;
+    musicBufferRef.current = null;
+    stopMusicPreview();
+    setAudio((prev) => ({ ...prev, customMusicName: null }));
+  };
+
+  const handleUploadCustomAvatar = (file: File) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!dataUrl) return;
+      const img = new Image();
+      img.onload = () => {
+        // Resize cleanly onto a square 512px max canvas so export & localStorage stay snappy
+        const maxDim = 512;
+        const scale = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
+        const w = Math.max(64, Math.round(img.naturalWidth * scale));
+        const h = Math.max(64, Math.round(img.naturalHeight * scale));
+        const tmp = document.createElement('canvas');
+        tmp.width = w;
+        tmp.height = h;
+        const tCtx = tmp.getContext('2d');
+        let finalUrl = dataUrl;
+        if (tCtx) {
+          tCtx.drawImage(img, 0, 0, w, h);
+          try {
+            finalUrl = tmp.toDataURL('image/jpeg', 0.88);
+          } catch {
+            finalUrl = dataUrl;
+          }
+        }
+        const cached = new Image();
+        cached.onload = () => {
+          imageCacheRef.current.set(finalUrl, cached);
+          setNarrator((prev) => ({
+            ...prev,
+            enabled: true,
+            presetId: 'custom',
+            customImageUrl: finalUrl,
+          }));
+          setRenderTick((n) => n + 1);
+        };
+        cached.src = finalUrl;
+      };
+      img.src = dataUrl;
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleExportVideo = async () => {
+    if (scenes.length === 0 || isExporting) return;
+    stopPlayback();
+    stopMusicPreview();
+    setExportResult(null);
+    setIsExporting(true);
+    setExportProgress(0);
+    setExportLabel(`Preparing ${exportResolution.toUpperCase()} canvas & studio audio...`);
+
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+
+    try {
+      if (!musicBufferRef.current && audio.musicMood !== 'none' && !customMusicBufferRef.current) {
+        musicBufferRef.current = await composeBackgroundMusic(
+          audio.musicMood,
+          Math.max(18, totalDuration + 4),
+        );
+      }
+
+      let result: ExportResult;
+      try {
+        result = await exportProjectWithFfmpeg({
+          scenes,
+          aspectRatio,
+          resolution: exportResolution,
+          subtitles,
+          audioSettings: audio,
+          narrator,
+          voiceBuffers: voiceBuffersRef.current,
+          musicBuffer: customMusicBufferRef.current || musicBufferRef.current,
+          imageCache: imageCacheRef.current,
+          onProgress: (pct, lbl) => {
+            setExportProgress(pct);
+            setExportLabel(lbl);
+          },
+          onLog: addDebugLog,
+          signal: controller.signal,
+        });
+      } catch (ffmpegErr) {
+        if (ffmpegErr instanceof Error && ffmpegErr.message === 'Export cancelled.') {
+          throw ffmpegErr;
+        }
+        const msg = ffmpegErr instanceof Error ? ffmpegErr.message : String(ffmpegErr);
+        addDebugLog(
+          'Export Fallback',
+          `FFmpeg render unavailable (${msg}); switching to real-time browser encoder.`,
+          'warn',
+        );
+        result = await exportProjectToVideo({
+          scenes,
+          aspectRatio,
+          resolution: exportResolution,
+          subtitles,
+          audioSettings: audio,
+          narrator,
+          voiceBuffers: voiceBuffersRef.current,
+          musicBuffer: customMusicBufferRef.current || musicBufferRef.current,
+          imageCache: imageCacheRef.current,
+          onProgress: (pct, lbl) => {
+            setExportProgress(pct);
+            setExportLabel(lbl);
+          },
+          signal: controller.signal,
+        });
+      }
+
+      setExportResult(result);
+    } catch (err) {
+      if (!(err instanceof Error && err.message === 'Export cancelled.')) {
+        const msg = err instanceof Error ? err.message : 'Video export failed.';
+        addDebugLog('Export', msg, 'error');
+        setGenerationError(msg);
+      }
+    } finally {
+      setIsExporting(false);
+      exportAbortRef.current = null;
+    }
+  };
+
+  // Scene CRUD helpers (automatically keep audio-locked wordTimings in sync on text edits)
+  const updateScene = useCallback(
+    (sceneId: string, updater: (prev: SceneItem) => SceneItem) => {
+      setScenes((prev) =>
+        prev.map((s) => {
+          if (s.id !== sceneId) return s;
+          const next = updater(s);
+          const textChanged =
+            next.subtitleText !== s.subtitleText || next.narration !== s.narration;
+          if (textChanged) {
+            const buf = voiceBuffersRef.current.get(sceneId);
+            if (buf) {
+              return {
+                ...next,
+                wordTimings: computeWordTimingsFromAudio(
+                  buf,
+                  next.subtitleText || next.narration,
+                  next.transcriptChunks,
+                ),
+              };
+            }
+          }
+          return next;
+        }),
+      );
+    },
+    [],
+  );
+
+  const handleSelectScene = (sceneId: string) => {
+    setSelectedSceneId(sceneId);
+    const startT = getSceneStartTime(sceneId);
+    const targetScene = scenes.find((s) => s.id === sceneId);
+    const dur = Math.max(0.5, targetScene?.duration ?? 4);
+    if (isPlaying) {
+      void startPlaybackFrom(startT);
+    } else {
+      // Land cleanly past the 0.36s cut transition so the chosen scene & motion graphics preview clearly
+      const previewOffset = targetScene?.visualType === 'motion-story'
+        ? Math.min(dur * 0.48, 1.8)
+        : Math.min(dur * 0.25, 0.42);
+      setCurrentTime(startT + previewOffset);
+    }
+    if (activeTab === 'script') {
+      setActiveTab('scene');
+    }
+  };
+
+  const handleAddScene = () => {
+    const newScene: SceneItem = {
+      id: makeSceneId(),
+      narration: 'Here is the key moment that changed everything.',
+      subtitleText: 'Here is the key moment that changed everything.',
+      visualType: 'motion-story',
+      celebrityName: '',
+      brollQuery: 'Mumbai skyline night',
+      photoCaption: 'Turning Point',
+      selectedPhotoUrl: '',
+      photoCandidates: [],
+      storyMotion: {
+        template: 'parallax-diorama',
+        setting: 'cityscape',
+        headline: 'The Turning Point',
+        beats: ['A bold vision begins', 'Against every doubt', 'Everything changes'],
+        metricStart: 'BEFORE',
+        metricEnd: 'BREAKTHROUGH',
+        routeFrom: 'Origin',
+        routeTo: 'Global Impact',
+        intensity: 'dynamic',
+      },
+      stickman: {
+        action: 'explaining',
+        prop: 'lightbulb',
+        speechBubble: 'Key insight!',
+        secondCharacter: false,
+        mood: 'excited',
+        label: '',
+      },
+      cameraMotion: 'ken-burns',
+      bgTheme: 'cinema-noir',
+      cinematicMood: 'golden-epic',
+      calloutStat: '',
+      transition: 'film-dissolve',
+      duration: 4.5,
+      audioStatus: 'idle',
+    };
+    setScenes((prev) => [...prev, newScene]);
+    setSelectedSceneId(newScene.id);
+    setActiveTab('scene');
+  };
+
+  const handleDuplicateScene = (sceneId: string) => {
+    const idx = scenes.findIndex((s) => s.id === sceneId);
+    if (idx === -1) return;
+    const orig = scenes[idx];
+    const copyId = makeSceneId();
+    const copy: SceneItem = {
+      ...orig,
+      id: copyId,
+      stickman: { ...orig.stickman },
+    };
+    const origBuf = voiceBuffersRef.current.get(orig.id);
+    if (origBuf) {
+      voiceBuffersRef.current.set(copyId, origBuf);
+    }
+    setScenes((prev) => [...prev.slice(0, idx + 1), copy, ...prev.slice(idx + 1)]);
+    setSelectedSceneId(copyId);
+  };
+
+  const handleDeleteScene = (sceneId: string) => {
+    stopPlayback();
+    voiceBuffersRef.current.delete(sceneId);
+    setScenes((prev) => {
+      const next = prev.filter((s) => s.id !== sceneId);
+      if (selectedSceneId === sceneId) {
+        setSelectedSceneId(next[0]?.id ?? null);
+      }
+      return next;
+    });
+    setCurrentTime(0);
+  };
+
+  const handleMoveScene = (sceneId: string, dir: -1 | 1) => {
+    setScenes((prev) => {
+      const idx = prev.findIndex((s) => s.id === sceneId);
+      const target = idx + dir;
+      if (idx === -1 || target < 0 || target >= prev.length) return prev;
+      const next = [...prev];
+      const [item] = next.splice(idx, 1);
+      next.splice(target, 0, item);
+      return next;
+    });
+  };
+
+  const handlePrevScene = () => {
+    if (scenes.length === 0) return;
+    const idx = scenes.findIndex((s) => s.id === activePlayheadSceneId);
+    const prevIdx = Math.max(0, (idx <= 0 ? 0 : idx - 1));
+    const startT = getSceneStartTime(scenes[prevIdx].id);
+    setSelectedSceneId(scenes[prevIdx].id);
+    if (isPlaying) {
+      void startPlaybackFrom(startT);
+    } else {
+      setCurrentTime(startT);
+    }
+  };
+
+  const handleNextScene = () => {
+    if (scenes.length === 0) return;
+    const idx = scenes.findIndex((s) => s.id === activePlayheadSceneId);
+    const nextIdx = Math.min(scenes.length - 1, idx + 1);
+    const startT = getSceneStartTime(scenes[nextIdx].id);
+    setSelectedSceneId(scenes[nextIdx].id);
+    if (isPlaying) {
+      void startPlaybackFrom(startT);
+    } else {
+      setCurrentTime(startT);
+    }
+  };
+
+  const selectedSceneIndex = scenes.findIndex((s) => s.id === selectedSceneId);
+  const selectedScene = selectedSceneIndex >= 0 ? scenes[selectedSceneIndex] : scenes[0] ?? null;
+  const missingVoiceCount = useMemo(
+    () =>
+      scenes.filter(
+        (s) => s.narration.trim().length > 0 && s.audioStatus !== 'ready',
+      ).length,
+    [scenes],
+  );
+
+  return (
+    <div className="min-h-screen md:h-screen w-screen md:overflow-hidden flex flex-col bg-[#0E1013] text-[#F1F3F5]">
+      {/* Strictly 3-zone Top Bar Contract */}
+      <header className="shrink-0 h-14 px-4 md:px-6 border-b border-white/[0.08] bg-[#12151A] flex items-center justify-between gap-4 md:gap-6">
+        {/* Zone 1: Brand wordmark + Live Log toggle */}
+        <div className="flex items-center gap-3 shrink-0">
+          <span className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap">
+            FrameScript
+          </span>
+          <button
+            type="button"
+            onClick={() => setDebugDrawerOpen(true)}
+            aria-label="Open diagnostics and live debug log"
+            title="Diagnostics & Live Log"
+            className="p-1.5 rounded-md text-[#8B93A1] hover:text-white hover:bg-white/[0.06] transition-colors"
+          >
+            <Terminal className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Zone 2: Clean single-line navigation tabs */}
+        <nav
+          aria-label="Studio sections"
+          className="flex items-center gap-4 md:gap-6 text-sm font-medium overflow-x-auto"
+        >
+          {(
+            [
+              { id: 'script', label: 'Script' },
+              { id: 'scene', label: 'Scene Editor' },
+              { id: 'subtitles', label: 'Subtitles' },
+              { id: 'audio', label: 'Voice & Music' },
+              { id: 'publish', label: 'Publish Kit' },
+            ] as Array<{ id: InspectorTab; label: string }>
+          ).map((navItem) => {
+            const active = activeTab === navItem.id;
+            return (
+              <button
+                key={navItem.id}
+                type="button"
+                onClick={() => setActiveTab(navItem.id)}
+                className={`relative py-4 text-sm transition-colors whitespace-nowrap shrink-0 ${
+                  active ? 'text-white' : 'text-[#8B93A1] hover:text-[#E5E7EB]'
+                }`}
+              >
+                {navItem.label}
+                {active && (
+                  <span className="absolute left-0 right-0 bottom-0 h-0.5 bg-[#E85D2A]" />
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Zone 3: Resolution toggle + primary CTA */}
+        <div className="flex items-center gap-2 shrink-0">
+          {scenes.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setExportResolution((r) => (r === '1080p' ? '720p' : '1080p'))}
+              disabled={isExporting}
+              title="Toggle MP4 export resolution"
+              className="hidden sm:inline-flex items-center px-2.5 py-2 rounded-md border border-white/[0.1] bg-[#181C24] hover:border-white/[0.25] text-[11px] font-mono text-[#D1D5DB] hover:text-white transition-colors"
+            >
+              {exportResolution.toUpperCase()}
+            </button>
+          )}
+          {scenes.length > 0 ? (
+            <button
+              type="button"
+              onClick={() => void handleExportVideo()}
+              disabled={isExporting || isGenerating}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-xs font-semibold text-white bg-[#E85D2A] hover:bg-[#D45020] disabled:opacity-45 transition-colors whitespace-nowrap shrink-0"
+            >
+              {isExporting ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>Exporting {exportProgress}%</span>
+                </>
+              ) : (
+                <>
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Export MP4</span>
+                </>
+              )}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handleGenerateVideo()}
+              disabled={isGenerating || script.trim().length < 10}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-xs font-semibold text-white bg-[#E85D2A] hover:bg-[#D45020] disabled:opacity-45 transition-colors whitespace-nowrap shrink-0"
+            >
+              {isGenerating ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>Generating...</span>
+                </>
+              ) : (
+                <>
+                  <Film className="w-3.5 h-3.5" />
+                  <span>Generate Video</span>
+                </>
+              )}
+            </button>
+          )}
+        </div>
+      </header>
+
+      {/* Main Studio Workspace */}
+      <div className="flex-1 md:min-h-0 flex flex-col md:flex-row md:overflow-hidden">
+        {/* Left Inspector Sidebar */}
+        <aside className="w-full md:w-[316px] lg:w-[368px] xl:w-[396px] shrink-0 border-b md:border-b-0 md:border-r border-white/[0.08] bg-[#14171C] md:overflow-y-auto">
+          {activeTab === 'script' && (
+            <ScriptPanel
+              title={title}
+              script={script}
+              aspectRatio={aspectRatio}
+              visualMix={visualMix}
+              visualStylePreset={visualStylePreset}
+              customStylePrompt={customStylePrompt}
+              audio={audio}
+              narrator={narrator}
+              isGenerating={isGenerating}
+              generationStep={generationStep}
+              error={generationError}
+              onChangeTitle={setTitle}
+              onChangeScript={setScript}
+              onChangeAspectRatio={setAspectRatio}
+              onChangeVisualMix={setVisualMix}
+              onChangeVisualStylePreset={setVisualStylePreset}
+              onChangeCustomStylePrompt={setCustomStylePrompt}
+              onSelectVoicePersona={(personaId) => {
+                const match = VOICE_PERSONAS.find((p) => p.id === personaId);
+                if (match) {
+                  setAudio((prev) => ({
+                    ...prev,
+                    voicePersonaId: match.id,
+                    voiceName: match.voiceName,
+                    voiceStyle: match.style,
+                  }));
+                  // Auto-pair studio host portrait with chosen voice persona (unless user chose custom/animated)
+                  setNarrator((prev) => {
+                    if (prev.presetId === 'custom' || prev.presetId === 'illustrated') {
+                      return prev;
+                    }
+                    const recId = getRecommendedAvatarForPersona(match.id);
+                    const recPreset = getNarratorPresetById(recId);
+                    return {
+                      ...prev,
+                      presetId: recId,
+                      displayName: recPreset?.name || prev.displayName,
+                      roleLabel: recPreset?.roleLabel || prev.roleLabel,
+                    };
+                  });
+                }
+              }}
+              onChangeMusicMood={(musicMood) => setAudio((prev) => ({ ...prev, musicMood }))}
+              onChangeNarrator={setNarrator}
+              onGenerate={() => void handleGenerateVideo()}
+              onCancelGeneration={handleCancelGeneration}
+              onLog={addDebugLog}
+            />
+          )}
+
+          {activeTab === 'scene' && (
+            <SceneInspector
+              scene={selectedScene}
+              sceneIndex={selectedSceneIndex >= 0 ? selectedSceneIndex : 0}
+              totalScenes={scenes.length}
+              aspectRatio={aspectRatio}
+              visualStylePreset={visualStylePreset}
+              customStylePrompt={customStylePrompt}
+              onUpdateScene={updateScene}
+              onRegenerateVoice={(sceneId) => {
+                const target = scenes.find((s) => s.id === sceneId);
+                if (target) {
+                  void generateSceneVoiceover(
+                    sceneId,
+                    target.narration,
+                    audio.voiceName,
+                    audio.voiceStyle,
+                    audio.trimDeadAir !== false,
+                  );
+                }
+              }}
+              onLog={addDebugLog}
+            />
+          )}
+
+          {activeTab === 'subtitles' && (
+            <SubtitlePanel subtitles={subtitles} onChange={setSubtitles} />
+          )}
+
+          {activeTab === 'audio' && (
+            <AudioPanel
+              audio={audio}
+              narrator={narrator}
+              isGeneratingVoices={isGeneratingVoices}
+              voiceProgressLabel={voiceProgressLabel}
+              voiceError={generationError}
+              isPreviewingMusic={isPreviewingMusic}
+              hasScenes={scenes.length > 0}
+              totalScenes={scenes.length}
+              missingVoiceCount={missingVoiceCount}
+              onChangeAudio={(next) => {
+                setAudio(next);
+                if (next.voicePersonaId !== audio.voicePersonaId && next.voicePersonaId !== 'custom') {
+                  setNarrator((prev) => {
+                    if (prev.presetId === 'custom' || prev.presetId === 'illustrated') {
+                      return prev;
+                    }
+                    const recId = getRecommendedAvatarForPersona(next.voicePersonaId);
+                    const recPreset = getNarratorPresetById(recId);
+                    return {
+                      ...prev,
+                      presetId: recId,
+                      displayName: recPreset?.name || prev.displayName,
+                      roleLabel: recPreset?.roleLabel || prev.roleLabel,
+                    };
+                  });
+                }
+                if (isPreviewingMusic) stopMusicPreview();
+              }}
+              onChangeNarrator={setNarrator}
+              onUploadCustomAvatar={handleUploadCustomAvatar}
+              onRegenerateAllVoices={() => void handleRegenerateAllVoices()}
+              onGenerateMissingVoices={() => void handleGenerateMissingVoices()}
+              onCancelGeneration={handleCancelGeneration}
+              onUploadCustomVoiceover={(file) => void handleUploadCustomVoiceover(file)}
+              onToggleMusicPreview={() => void handleToggleMusicPreview()}
+              onUploadCustomMusic={(file) => void handleUploadCustomMusic(file)}
+              onClearCustomMusic={handleClearCustomMusic}
+            />
+          )}
+
+          {activeTab === 'publish' && (
+            <YouTubeKitPanel
+              title={title}
+              script={script}
+              visualStylePreset={visualStylePreset}
+              customStylePrompt={customStylePrompt}
+              scenes={scenes}
+              youtubeKit={youtubeKit}
+              onChangeYoutubeKit={setYoutubeKit}
+              onApplyTitle={setTitle}
+              onLog={addDebugLog}
+            />
+          )}
+        </aside>
+
+        {/* Right Stage: Live Video Monitor + Horizontal Storyboard Timeline */}
+        <main className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+          <VideoMonitor
+            scenes={scenes}
+            aspectRatio={aspectRatio}
+            exportResolution={exportResolution}
+            subtitles={subtitles}
+            narrator={narrator}
+            currentTime={currentTime}
+            totalDuration={totalDuration}
+            isPlaying={isPlaying}
+            muted={muted}
+            imageCache={imageCacheRef.current}
+            voiceBuffers={voiceBuffersRef.current}
+            renderTick={renderTick}
+            isGenerating={isGenerating}
+            generationStep={generationStep}
+            isExporting={isExporting}
+            exportProgress={exportProgress}
+            exportLabel={exportLabel}
+            exportResult={exportResult}
+            projectTitle={title}
+            onTogglePlay={() => {
+              if (isPlaying) {
+                stopPlayback();
+              } else {
+                void startPlaybackFrom(currentTime);
+              }
+            }}
+            onSeek={(t) => {
+              setCurrentTime(t);
+              if (isPlaying) {
+                void startPlaybackFrom(t);
+              }
+            }}
+            onPrevScene={handlePrevScene}
+            onNextScene={handleNextScene}
+            onToggleMute={() => {
+              const nextMuted = !muted;
+              setMuted(nextMuted);
+              if (isPlaying) {
+                void audioControllerRef.current?.playFrom(
+                  currentTime,
+                  scenes,
+                  voiceBuffersRef.current,
+                  musicBufferRef.current,
+                  audio,
+                  nextMuted,
+                );
+              }
+            }}
+            onCancelExport={() => exportAbortRef.current?.abort()}
+            onDismissExportResult={() => {
+              if (exportResult?.url) {
+                URL.revokeObjectURL(exportResult.url);
+              }
+              setExportResult(null);
+            }}
+            onDownloadSrt={handleDownloadSrt}
+            onQuickGenerate={() => void handleGenerateVideo()}
+            onLog={addDebugLog}
+          />
+
+          <TimelineStrip
+            scenes={scenes}
+            selectedSceneId={selectedScene?.id ?? null}
+            activePlayheadSceneId={activePlayheadSceneId}
+            isPlaying={isPlaying}
+            totalDuration={totalDuration}
+            onSelectScene={handleSelectScene}
+            onAddScene={handleAddScene}
+            onDuplicateScene={handleDuplicateScene}
+            onDeleteScene={handleDeleteScene}
+            onMoveScene={handleMoveScene}
+          />
+        </main>
+      </div>
+
+      <DebugLogDrawer
+        open={debugDrawerOpen}
+        logs={debugLogs}
+        onClose={() => setDebugDrawerOpen(false)}
+        onClearLogs={() => setDebugLogs([])}
+        onLog={addDebugLog}
+      />
+    </div>
+  );
+}
