@@ -114,6 +114,7 @@ export function drawSceneBackground(
   t = 0,
 ) {
   const pal = getStickmanPalette(theme);
+  const resScale = ctx.canvas ? Math.max(0.5, Math.min(ctx.canvas.width, ctx.canvas.height) / 720) : Math.max(0.5, Math.min(w, h) / 720);
   const drift = Math.sin(t * 0.4) * w * 0.03;
 
   const grad = ctx.createRadialGradient(
@@ -135,7 +136,7 @@ export function drawSceneBackground(
   const step = Math.round(Math.min(w, h) / 16);
   if (theme === 'blueprint') {
     ctx.strokeStyle = pal.gridColor;
-    ctx.lineWidth = 1;
+    ctx.lineWidth = Math.max(1, resScale);
     ctx.beginPath();
     for (let gx = x; gx <= x + w; gx += step) {
       ctx.moveTo(gx, y);
@@ -149,7 +150,7 @@ export function drawSceneBackground(
 
     // Subtle rotating schematic arcs in background
     ctx.strokeStyle = 'rgba(147, 197, 253, 0.09)';
-    ctx.lineWidth = 1.5;
+    ctx.lineWidth = 1.5 * resScale;
     ctx.beginPath();
     ctx.arc(x + w * 0.5, y + h * 0.45, Math.min(w, h) * 0.34, t * 0.2, t * 0.2 + Math.PI * 1.35);
     ctx.stroke();
@@ -198,7 +199,7 @@ export function drawSceneBackground(
     for (let gx = x + step / 2; gx < x + w; gx += step) {
       for (let gy = y + step / 2; gy < y + h; gy += step) {
         ctx.beginPath();
-        ctx.arc(gx, gy, 1.35, 0, Math.PI * 2);
+        ctx.arc(gx, gy, 1.35 * resScale, 0, Math.PI * 2);
         ctx.fill();
       }
     }
@@ -248,12 +249,14 @@ interface DrawCharacterOptions {
   facing: 1 | -1;
   pal: StickmanThemePalette;
   isSecondary?: boolean;
+  voiceEnergy?: number;
+  isSpeaking?: boolean;
 }
 
 function drawStickCharacter(ctx: CanvasRenderingContext2D, opts: DrawCharacterOptions) {
-  const { cx, groundY, scale, t, action, mood, facing, pal, isSecondary } = opts;
+  const { cx, groundY, scale, t, action, mood, facing, pal, isSecondary, voiceEnergy, isSpeaking } = opts;
 
-  const lineW = Math.max(3.5, 5.2 * scale);
+  const lineW = 5.2 * scale;
   const headR = 26 * scale;
   const torsoLen = 78 * scale;
   const upperArm = 40 * scale;
@@ -359,9 +362,14 @@ function drawStickCharacter(ctx: CanvasRenderingContext2D, opts: DrawCharacterOp
   let rHandX = shoulderX + 36 * scale;
   let rHandY = shoulderY + 62 * scale;
 
+  const voiceAmp =
+    typeof voiceEnergy === 'number' && !isSecondary
+      ? 0.42 + Math.min(1, voiceEnergy) * 0.78
+      : 1;
+
   if (action === 'explaining' || action === 'presenting') {
-    const g1 = Math.sin(t * 5.2);
-    const g2 = Math.cos(t * 4.1);
+    const g1 = Math.sin(t * 5.2) * voiceAmp;
+    const g2 = Math.cos(t * 4.1) * voiceAmp;
     rElbowX = shoulderX + 34 * facing * scale;
     rElbowY = shoulderY + (14 + g1 * 10) * scale;
     rHandX = shoulderX + (68 + g2 * 8) * facing * scale;
@@ -372,7 +380,7 @@ function drawStickCharacter(ctx: CanvasRenderingContext2D, opts: DrawCharacterOp
     lHandX = shoulderX - 10 * facing * scale;
     lHandY = shoulderY + (44 + g2 * 6) * scale;
   } else if (action === 'pointing') {
-    const pulse = Math.sin(t * 6) * 5 * scale;
+    const pulse = Math.sin(t * 6) * 5 * scale * voiceAmp;
     rElbowX = shoulderX + 40 * facing * scale;
     rElbowY = shoulderY - 6 * scale;
     rHandX = shoulderX + (82 * scale + pulse) * facing;
@@ -515,7 +523,7 @@ function drawStickCharacter(ctx: CanvasRenderingContext2D, opts: DrawCharacterOp
 
   ctx.fillStyle = isSecondary ? pal.accent : pal.ink;
   if (blink) {
-    ctx.lineWidth = Math.max(2, 2.5 * scale);
+    ctx.lineWidth = 2.5 * scale;
     ctx.beginPath();
     ctx.moveTo(headX + eyeOffsetX - eyeSep - 3 * scale, eyeY);
     ctx.lineTo(headX + eyeOffsetX - eyeSep + 3 * scale, eyeY);
@@ -531,7 +539,7 @@ function drawStickCharacter(ctx: CanvasRenderingContext2D, opts: DrawCharacterOp
   }
 
   // Eyebrows for mood
-  ctx.lineWidth = Math.max(2, 2.4 * scale);
+  ctx.lineWidth = 2.4 * scale;
   if (mood === 'determined' || mood === 'serious') {
     ctx.beginPath();
     ctx.moveTo(headX + eyeOffsetX - eyeSep - 4 * scale, eyeY - 9 * scale);
@@ -548,30 +556,41 @@ function drawStickCharacter(ctx: CanvasRenderingContext2D, opts: DrawCharacterOp
     ctx.stroke();
   }
 
-  // Mouth (animated talking bounce)
-  const talkOpen = Math.abs(Math.sin(t * 11)) * 4.5 * scale;
+  // Mouth (locked strictly to actual voice energy when available so pauses rest naturally)
+  const hasVoiceSignal = typeof voiceEnergy === 'number' && !isSecondary;
+  const speakingNow = hasVoiceSignal ? Boolean(isSpeaking) : true;
+  const talkOpen = hasVoiceSignal
+    ? speakingNow
+      ? Math.max(1.2, Math.min(1, voiceEnergy!) * 5.4 + Math.abs(Math.sin(t * 15)) * voiceEnergy! * 1.8) * scale
+      : 0
+    : Math.abs(Math.sin(t * 11)) * 4.2 * scale;
   const mouthX = headX + eyeOffsetX;
   const mouthY = headY + 9 * scale;
   ctx.beginPath();
   if (action === 'shocked') {
     ctx.ellipse(mouthX, mouthY + 2 * scale, 5 * scale, 7 * scale, 0, 0, Math.PI * 2);
     ctx.stroke();
-  } else if (mood === 'happy' || mood === 'excited' || action === 'celebrating') {
+  } else if (!speakingNow && (mood === 'happy' || mood === 'excited' || action === 'celebrating')) {
     ctx.arc(mouthX, mouthY - 2 * scale, 7.5 * scale, 0.15 * Math.PI, 0.85 * Math.PI);
     ctx.stroke();
-  } else if (mood === 'confused') {
+  } else if (mood === 'confused' && !speakingNow) {
     ctx.moveTo(mouthX - 6 * scale, mouthY + 2 * scale);
     ctx.quadraticCurveTo(mouthX, mouthY - 3 * scale, mouthX + 6 * scale, mouthY + 2 * scale);
     ctx.stroke();
+  } else if (!speakingNow && hasVoiceSignal) {
+    // Clean calm closed mouth during vocal pauses and silence
+    ctx.moveTo(mouthX - 5.5 * scale, mouthY);
+    ctx.quadraticCurveTo(mouthX, mouthY + 1.2 * scale, mouthX + 5.5 * scale, mouthY);
+    ctx.stroke();
   } else {
-    ctx.ellipse(mouthX, mouthY, 5.5 * scale, Math.max(1.5 * scale, talkOpen * 0.7), 0, 0, Math.PI * 2);
+    ctx.ellipse(mouthX, mouthY, 5.5 * scale, Math.max(1.4 * scale, talkOpen * 0.7), 0, 0, Math.PI * 2);
     ctx.stroke();
   }
 
   // Shock lines around head when shocked
   if (action === 'shocked') {
     ctx.strokeStyle = pal.accent;
-    ctx.lineWidth = Math.max(2.5, 3 * scale);
+    ctx.lineWidth = 3 * scale;
     for (let i = -1; i <= 1; i++) {
       const ang = -Math.PI / 2 + i * 0.55;
       const r1 = headR + 12 * scale;
@@ -586,7 +605,7 @@ function drawStickCharacter(ctx: CanvasRenderingContext2D, opts: DrawCharacterOp
   // Motion speed lines when running
   if (action === 'running') {
     ctx.strokeStyle = pal.accentSoft;
-    ctx.lineWidth = Math.max(2, 2.6 * scale);
+    ctx.lineWidth = 2.6 * scale;
     for (let i = 0; i < 3; i++) {
       const ly = shoulderY + (i * 22 - 12) * scale;
       const offset = ((t * 140 + i * 24) % 40) * scale;
@@ -605,7 +624,7 @@ function drawStickCharacter(ctx: CanvasRenderingContext2D, opts: DrawCharacterOp
     const deskW = 78 * scale;
     const deskY = shoulderY + 38 * scale;
     ctx.strokeStyle = pal.inkMuted;
-    ctx.lineWidth = Math.max(3, 4 * scale);
+    ctx.lineWidth = 4 * scale;
     ctx.beginPath();
     ctx.moveTo(deskX - 10 * facing * scale, deskY);
     ctx.lineTo(deskX + deskW * facing, deskY);
@@ -633,6 +652,7 @@ function drawProp(
   scale: number,
   t: number,
   pal: StickmanThemePalette,
+  speechProgress?: number,
 ) {
   if (prop === 'none') return;
   const floatY = Math.sin(t * 3.4) * 7 * scale;
@@ -689,10 +709,14 @@ function drawProp(
       ctx.fill();
       ctx.stroke();
 
-      const progress = Math.min(1, 0.35 + (t % 4) * 0.25);
+      const progress =
+        typeof speechProgress === 'number'
+          ? Math.max(0.18, Math.min(1, speechProgress))
+          : Math.min(1, 0.35 + (t % 4) * 0.25);
       const bars = [0.35, 0.55, 0.45, 0.85];
       bars.forEach((val, idx) => {
-        const barH = bh * 0.65 * val * progress;
+        const localBar = Math.max(0.15, Math.min(1, (progress - idx * 0.14) / 0.45));
+        const barH = bh * 0.65 * val * localBar;
         const bx = -bw / 2 + (14 + idx * 20) * scale;
         const by = bh / 2 - 12 * scale - barH;
         ctx.fillStyle = idx === 3 ? pal.accent : pal.inkMuted;
@@ -848,19 +872,20 @@ function drawSpeechBubble(
   minTopY: number,
   maxW: number,
   scale: number,
+  resScale: number,
   pal: StickmanThemePalette,
   t: number,
 ) {
   const clean = text.trim();
   if (!clean) return;
 
-  // Smooth spring entrance animation over first 0.28s
-  const enterT = Math.max(0, Math.min(1, t / 0.28));
+  // Snappy 0.20s spring entrance timed from voice onset
+  const enterT = Math.max(0, Math.min(1, t / 0.2));
   const springScale =
     enterT < 1 ? 0.84 + 0.16 * (1 - Math.pow(1 - enterT, 3)) : 1;
 
   ctx.save();
-  const fontSize = Math.round(Math.max(14, 21 * scale));
+  const fontSize = Math.round(Math.max(14 * resScale, 21 * scale));
   ctx.font = `700 ${fontSize}px "Bricolage Grotesque", "Plus Jakarta Sans", sans-serif`;
 
   const words = clean.split(/\s+/);
@@ -895,11 +920,11 @@ function drawSpeechBubble(
   ctx.translate(-x, -(by + bh / 2));
 
   ctx.shadowColor = 'rgba(0, 0, 0, 0.32)';
-  ctx.shadowBlur = 16;
-  ctx.shadowOffsetY = 6;
+  ctx.shadowBlur = 16 * resScale;
+  ctx.shadowOffsetY = 6 * resScale;
   ctx.fillStyle = pal.bubbleBg;
   ctx.strokeStyle = pal.bubbleBorder;
-  ctx.lineWidth = Math.max(2.2, 2.8 * scale);
+  ctx.lineWidth = Math.max(2.2 * resScale, 2.8 * scale);
   drawRoundedRect(ctx, bx, by, bw, bh, 13 * scale);
   ctx.fill();
   ctx.shadowBlur = 0;
@@ -935,7 +960,15 @@ export function renderStickmanPanel(
   stickman: StickmanConfig,
   bgTheme: SceneBgTheme,
   t: number,
-  options?: { drawBg?: boolean; facing?: 1 | -1; hideLabel?: boolean },
+  options?: {
+    drawBg?: boolean;
+    facing?: 1 | -1;
+    hideLabel?: boolean;
+    voiceEnergy?: number;
+    isSpeaking?: boolean;
+    speechProgress?: number;
+    firstVoicedSec?: number;
+  },
 ) {
   const { x, y, w, h } = rect;
   const pal = getStickmanPalette(bgTheme);
@@ -949,8 +982,11 @@ export function renderStickmanPanel(
     drawSceneBackground(ctx, x, y, w, h, bgTheme, t);
   }
 
-  const baseScale = Math.min(w / 520, h / 460) * 1.1;
-  const scale = Math.max(0.55, Math.min(1.52, baseScale));
+  const resScale = ctx.canvas ? Math.max(0.5, Math.min(ctx.canvas.width, ctx.canvas.height) / 720) : Math.max(0.5, Math.min(w, h) / 720);
+  const refW = w / resScale;
+  const refH = h / resScale;
+  const baseScale = Math.min(refW / 520, refH / 460) * 1.1;
+  const scale = Math.max(0.55, Math.min(1.52, baseScale)) * resScale;
   // Keep feet cleanly above the bottom subtitle lane (height * 0.86)
   const groundY = y + h * 0.72;
 
@@ -961,7 +997,7 @@ export function renderStickmanPanel(
   lineGrad.addColorStop(0.82, pal.inkMuted);
   lineGrad.addColorStop(1, 'rgba(0,0,0,0)');
   ctx.strokeStyle = lineGrad;
-  ctx.lineWidth = Math.max(2, 2.5 * scale);
+  ctx.lineWidth = Math.max(2 * resScale, 2.5 * scale);
   ctx.beginPath();
   ctx.moveTo(x + w * 0.08, groundY + 4 * scale);
   ctx.lineTo(x + w * 0.92, groundY + 4 * scale);
@@ -983,6 +1019,8 @@ export function renderStickmanPanel(
       mood: stickman.mood,
       facing: 1,
       pal,
+      voiceEnergy: options?.voiceEnergy,
+      isSpeaking: options?.isSpeaking,
     });
     drawStickCharacter(ctx, {
       cx: rightX,
@@ -997,7 +1035,7 @@ export function renderStickmanPanel(
     });
     // Place prop below speech bubble so they NEVER overlap
     const propY = hasBubble ? y + h * 0.43 : y + h * 0.28;
-    drawProp(ctx, stickman.prop, x + w * 0.5, propY, scale * 0.86, t, pal);
+    drawProp(ctx, stickman.prop, x + w * 0.5, propY, scale * 0.86, t, pal, options?.speechProgress);
   } else {
     const charX =
       stickman.prop !== 'none'
@@ -1013,12 +1051,14 @@ export function renderStickmanPanel(
       mood: stickman.mood,
       facing,
       pal,
+      voiceEnergy: options?.voiceEnergy,
+      isSpeaking: options?.isSpeaking,
     });
 
     if (stickman.prop !== 'none') {
       const propX = x + w * (facing === 1 ? 0.68 : 0.32);
       const propY = y + h * 0.38;
-      drawProp(ctx, stickman.prop, propX, propY, scale, t, pal);
+      drawProp(ctx, stickman.prop, propX, propY, scale, t, pal, options?.speechProgress);
     }
   }
 
@@ -1028,7 +1068,7 @@ export function renderStickmanPanel(
     for (let i = 0; i < 14; i++) {
       const seed = i * 47.3;
       const px = x + w * (0.15 + ((seed * 13) % 70) / 100);
-      const py = y + ((t * 90 + seed * 17) % (h * 0.68));
+      const py = y + ((t * 90 * resScale + seed * 17 * resScale) % (h * 0.68));
       ctx.fillStyle = colors[i % colors.length];
       ctx.save();
       ctx.translate(px, py);
@@ -1038,7 +1078,7 @@ export function renderStickmanPanel(
     }
   }
 
-  // Speech bubble (clamped cleanly inside upper safe margin, never colliding with celebrating hands)
+  // Speech bubble synchronized to first spoken word onset
   if (hasBubble) {
     const bubbleX =
       !hasSecond && stickman.prop !== 'none'
@@ -1046,6 +1086,7 @@ export function renderStickmanPanel(
         : x + w * 0.5;
     const bubbleAnchorY = stickman.action === 'celebrating' ? y + h * 0.22 : y + h * 0.25;
     const minTopY = y + h * 0.085;
+    const bubbleTime = Math.max(0, t - (options?.firstVoicedSec ?? 0));
     drawSpeechBubble(
       ctx,
       stickman.speechBubble,
@@ -1054,15 +1095,18 @@ export function renderStickmanPanel(
       minTopY,
       w * 0.68,
       scale * 0.88,
+      resScale,
       pal,
-      t,
+      bubbleTime,
     );
   }
 
   // Editorial scene caption placed safely in top-left corner (NEVER overlapping bottom subtitles!)
   if (stickman.label && stickman.label.trim() && !options?.hideLabel) {
     const cleanLbl = stickman.label.trim();
-    const fontSize = Math.round(Math.max(12, Math.min(18, Math.min(w, h) * 0.025)));
+    const fontSize = Math.round(
+      Math.max(12 * resScale, Math.min(18 * resScale, Math.min(w, h) * 0.025)),
+    );
     ctx.font = `600 ${fontSize}px "Plus Jakarta Sans", sans-serif`;
     const tw = ctx.measureText(cleanLbl).width;
     const px = fontSize * 0.75;
@@ -1071,16 +1115,21 @@ export function renderStickmanPanel(
     const by = y + Math.round(h * 0.048);
 
     ctx.fillStyle = pal.isLight ? 'rgba(20, 23, 29, 0.84)' : 'rgba(9, 12, 17, 0.72)';
-    drawRoundedRect(ctx, bx, by, tw + px * 2 + 6, fontSize + py * 2, 5);
+    drawRoundedRect(ctx, bx, by, tw + px * 2 + 6 * resScale, fontSize + py * 2, 5 * resScale);
     ctx.fill();
 
     ctx.fillStyle = pal.accent;
-    ctx.fillRect(bx + 1, by + 5, 3, fontSize + py * 2 - 10);
+    ctx.fillRect(
+      bx + 1 * resScale,
+      by + 5 * resScale,
+      3 * resScale,
+      fontSize + py * 2 - 10 * resScale,
+    );
 
     ctx.fillStyle = '#F8FAFC';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText(cleanLbl, bx + px + 4, by + (fontSize + py * 2) / 2);
+    ctx.fillText(cleanLbl, bx + px + 4 * resScale, by + (fontSize + py * 2) / 2);
   }
 
   ctx.restore();

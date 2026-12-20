@@ -620,6 +620,7 @@ export function renderNarratorAvatar(
   );
 
   const minDim = Math.min(width, height);
+  const resScale = Math.max(0.5, minDim / 720);
   const isPortrait = height > width;
   const sizeScale = settings.size === 'compact' ? 0.165 : settings.size === 'large' ? 0.255 : 0.21;
   const baseSize = Math.round(minDim * sizeScale);
@@ -678,13 +679,13 @@ export function renderNarratorAvatar(
 
     // 1. Voice-reactive soft outer studio ring glow
     if (voice.energy > 0.06) {
-      const ringExpand = radius + 4 + voice.energy * Math.max(5, radius * 0.11);
+      const ringExpand = radius + 4 * resScale + voice.energy * Math.max(5 * resScale, radius * 0.11);
       ctx.save();
       ctx.beginPath();
       ctx.arc(cx, cy, ringExpand, 0, Math.PI * 2);
       ctx.strokeStyle = accentColor;
       ctx.globalAlpha = 0.16 + voice.energy * 0.42;
-      ctx.lineWidth = Math.max(2, radius * 0.045);
+      ctx.lineWidth = Math.max(2 * resScale, radius * 0.045);
       ctx.stroke();
       ctx.restore();
     }
@@ -703,7 +704,7 @@ export function renderNarratorAvatar(
     // 3. Clipped circular narrator media
     ctx.save();
     ctx.beginPath();
-    ctx.arc(cx, cy, radius - 2, 0, Math.PI * 2);
+    ctx.arc(cx, cy, radius - 2 * resScale, 0, Math.PI * 2);
     ctx.clip();
     if (useIllustrated) {
       drawIllustratedStudioHost(
@@ -742,16 +743,16 @@ export function renderNarratorAvatar(
 
     // 4. Dual studio bezel ring (dark inner lip + warm reactive outer rim)
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.18)';
-    ctx.lineWidth = Math.max(2, radius * 0.032);
+    ctx.lineWidth = Math.max(2 * resScale, radius * 0.032);
     ctx.beginPath();
-    ctx.arc(cx, cy, radius - 1.5, 0, Math.PI * 2);
+    ctx.arc(cx, cy, radius - 1.5 * resScale, 0, Math.PI * 2);
     ctx.stroke();
 
     ctx.strokeStyle = voice.isSpeaking ? accentColor : 'rgba(255, 255, 255, 0.36)';
     ctx.globalAlpha = voice.isSpeaking ? 0.55 + voice.energy * 0.45 : 0.45;
-    ctx.lineWidth = Math.max(2.2, radius * 0.038);
+    ctx.lineWidth = Math.max(2.2 * resScale, radius * 0.038);
     ctx.beginPath();
-    ctx.arc(cx, cy, radius + 0.5, 0, Math.PI * 2);
+    ctx.arc(cx, cy, radius + 0.5 * resScale, 0, Math.PI * 2);
     ctx.stroke();
     ctx.globalAlpha = 1;
 
@@ -760,37 +761,42 @@ export function renderNarratorAvatar(
       const nameText = (settings.displayName || '').trim();
       const roleText = (settings.roleLabel || '').trim();
       const showText = settings.showNameplate && nameText.length > 0;
-      const fontSize = Math.max(11, Math.round(minDim * 0.017));
-      const roleFontSize = Math.max(9, Math.round(fontSize * 0.78));
+      const fontSize = Math.max(11 * resScale, Math.round(minDim * 0.017));
+      const roleFontSize = Math.max(9 * resScale, Math.round(fontSize * 0.78));
       const barPadH = Math.round(fontSize * 0.75);
       const waveW = settings.showAudioWave ? Math.round(fontSize * 2.1) : 0;
+      const gapWaveText = 8 * resScale;
+      const roleGap = 4 * resScale;
 
       ctx.font = `600 ${fontSize}px "Space Grotesk", "Inter", sans-serif`;
       const nameW = showText ? ctx.measureText(nameText).width : 0;
       ctx.font = `500 ${roleFontSize}px "Inter", sans-serif`;
-      const roleW = showText && roleText ? ctx.measureText(`· ${roleText}`).width + 4 : 0;
+      const roleW = showText && roleText ? ctx.measureText(`· ${roleText}`).width + roleGap : 0;
 
       const contentW =
         (settings.showAudioWave ? waveW : 0) +
-        (settings.showAudioWave && showText ? 8 : 0) +
+        (settings.showAudioWave && showText ? gapWaveText : 0) +
         nameW +
         roleW;
-      const stripW = Math.max(contentW + barPadH * 2, settings.showAudioWave && !showText ? waveW + 18 : 0);
-      const stripH = Math.max(22, Math.round(fontSize * 1.8));
+      const stripW = Math.max(
+        contentW + barPadH * 2,
+        settings.showAudioWave && !showText ? waveW + 18 * resScale : 0,
+      );
+      const stripH = Math.max(22 * resScale, Math.round(fontSize * 1.8));
       const stripX = cx - stripW / 2;
       const stripY = cy + radius - Math.round(stripH * 0.34);
 
       ctx.save();
       ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
-      ctx.shadowBlur = 10;
+      ctx.shadowBlur = 10 * resScale;
       ctx.fillStyle = 'rgba(12, 15, 20, 0.9)';
-      roundRectPath(ctx, stripX, stripY, stripW, stripH, 6);
+      roundRectPath(ctx, stripX, stripY, stripW, stripH, 6 * resScale);
       ctx.fill();
       ctx.restore();
 
       ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
-      ctx.lineWidth = 1;
-      roundRectPath(ctx, stripX, stripY, stripW, stripH, 6);
+      ctx.lineWidth = Math.max(1, resScale);
+      roundRectPath(ctx, stripX, stripY, stripW, stripH, 6 * resScale);
       ctx.stroke();
 
       let cursorX = stripX + barPadH;
@@ -806,7 +812,7 @@ export function renderNarratorAvatar(
           voice.bars,
           accentColor,
         );
-        cursorX += waveW + (showText ? 8 : 0);
+        cursorX += waveW + (showText ? gapWaveText : 0);
       }
 
       if (showText) {
@@ -814,13 +820,13 @@ export function renderNarratorAvatar(
         ctx.textBaseline = 'middle';
         ctx.font = `600 ${fontSize}px "Space Grotesk", "Inter", sans-serif`;
         ctx.fillStyle = '#F8FAFC';
-        ctx.fillText(nameText, cursorX, textMidY + 0.5);
-        cursorX += nameW + 4;
+        ctx.fillText(nameText, cursorX, textMidY + 0.5 * resScale);
+        cursorX += nameW + roleGap;
 
         if (roleText) {
           ctx.font = `500 ${roleFontSize}px "Inter", sans-serif`;
           ctx.fillStyle = 'rgba(209, 213, 219, 0.78)';
-          ctx.fillText(`· ${roleText}`, cursorX, textMidY + 0.5);
+          ctx.fillText(`· ${roleText}`, cursorX, textMidY + 0.5 * resScale);
         }
       }
     }
@@ -833,8 +839,15 @@ export function renderNarratorAvatar(
       ctx.save();
       ctx.strokeStyle = accentColor;
       ctx.globalAlpha = 0.18 + voice.energy * 0.36;
-      ctx.lineWidth = Math.max(2.5, minDim * 0.0045);
-      roundRectPath(ctx, x - 3, y - 3, boxW + 6, boxH + 6, cornerRadius + 3);
+      ctx.lineWidth = Math.max(2.5 * resScale, minDim * 0.0045);
+      roundRectPath(
+        ctx,
+        x - 3 * resScale,
+        y - 3 * resScale,
+        boxW + 6 * resScale,
+        boxH + 6 * resScale,
+        cornerRadius + 3 * resScale,
+      );
       ctx.stroke();
       ctx.restore();
     }
@@ -891,10 +904,10 @@ export function renderNarratorAvatar(
       ctx.fillStyle = scrim;
       ctx.fillRect(x, y + boxH - scrimH, boxW, scrimH);
 
-      const padX = Math.max(10, Math.round(boxW * 0.075));
-      const padBottom = Math.max(8, Math.round(boxH * 0.065));
-      const fontSize = Math.max(11, Math.round(minDim * 0.017));
-      const roleSize = Math.max(9, Math.round(fontSize * 0.78));
+      const padX = Math.max(10 * resScale, Math.round(boxW * 0.075));
+      const padBottom = Math.max(8 * resScale, Math.round(boxH * 0.065));
+      const fontSize = Math.max(11 * resScale, Math.round(minDim * 0.017));
+      const roleSize = Math.max(9 * resScale, Math.round(fontSize * 0.78));
 
       if (settings.showNameplate && settings.displayName.trim()) {
         ctx.textAlign = 'left';
@@ -902,7 +915,7 @@ export function renderNarratorAvatar(
         ctx.font = `600 ${fontSize}px "Space Grotesk", "Inter", sans-serif`;
         ctx.fillStyle = '#FFFFFF';
         const roleTrim = (settings.roleLabel || '').trim();
-        const nameY = roleTrim ? y + boxH - padBottom - roleSize - 2 : y + boxH - padBottom;
+        const nameY = roleTrim ? y + boxH - padBottom - roleSize - 2 * resScale : y + boxH - padBottom;
         ctx.fillText(settings.displayName.trim(), x + padX, nameY);
 
         if (roleTrim) {
@@ -913,8 +926,8 @@ export function renderNarratorAvatar(
       }
 
       if (settings.showAudioWave) {
-        const waveW = Math.max(22, Math.round(fontSize * 2.15));
-        const waveH = Math.max(12, Math.round(fontSize * 1.15));
+        const waveW = Math.max(22 * resScale, Math.round(fontSize * 2.15));
+        const waveH = Math.max(12 * resScale, Math.round(fontSize * 1.15));
         const waveCenterX = x + boxW - padX - waveW / 2;
         const waveCenterY = y + boxH - padBottom - waveH / 2;
         drawVoiceEqualizerBars(ctx, waveCenterX, waveCenterY, waveW, waveH, voice.bars, accentColor);
@@ -926,7 +939,7 @@ export function renderNarratorAvatar(
     // 4. Crisp broadcast bezel border
     ctx.strokeStyle = voice.isSpeaking ? accentColor : 'rgba(255, 255, 255, 0.2)';
     ctx.globalAlpha = voice.isSpeaking ? 0.58 + voice.energy * 0.42 : 0.72;
-    ctx.lineWidth = Math.max(1.8, minDim * 0.0028);
+    ctx.lineWidth = Math.max(1.8 * resScale, minDim * 0.0028);
     roundRectPath(ctx, x, y, boxW, boxH, cornerRadius);
     ctx.stroke();
   }

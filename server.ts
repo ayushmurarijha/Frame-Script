@@ -19,6 +19,7 @@ import {
   isValidJobId,
   saveJobMasterAudio,
 } from './server/ffmpegPipeline.ts';
+import { parseUniversalScript, sanitizeSpokenLine } from './src/utils/scriptParser.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1212,6 +1213,68 @@ function estimateSpokenWordCount(text: string): number {
   return Math.max(tokens.length, Math.round(total));
 }
 
+function indicAndLatinPhoneticSkeleton(raw: string): string {
+  const norm = raw
+    .normalize('NFKD')
+    .replace(/[\u093C\u09BC\u0A3C\u09CD\u09CD\u0A4D]/g, '')
+    .toLowerCase();
+
+  let out = '';
+  for (let i = 0; i < norm.length; i++) {
+    const cp = norm.codePointAt(i)!;
+    if (cp > 0xffff) i++;
+
+    if (cp >= 0x30 && cp <= 0x39) {
+      out += String.fromCharCode(cp);
+      continue;
+    }
+    if (cp >= 0x61 && cp <= 0x7a) {
+      out += String.fromCharCode(cp);
+      continue;
+    }
+    // Map Devanagari (0x0900), Bengali (0x0980), Gurmukhi (0x0A00) uniformly via block offset
+    let off = -1;
+    if (cp >= 0x0900 && cp <= 0x097f) off = cp - 0x0900;
+    else if (cp >= 0x0980 && cp <= 0x09ff) off = cp - 0x0980;
+    else if (cp >= 0x0a00 && cp <= 0x0a7f) off = cp - 0x0a00;
+
+    if (off >= 0) {
+      if (off >= 0x66 && off <= 0x6f) {
+        out += String(off - 0x66);
+      } else if (off === 0x05 || off === 0x06) out += 'a';
+      else if (off === 0x07 || off === 0x08 || off === 0x3f || off === 0x40) out += 'i';
+      else if (off === 0x09 || off === 0x0a || off === 0x41 || off === 0x42) out += 'u';
+      else if (off === 0x0f || off === 0x10 || off === 0x47 || off === 0x48) out += 'e';
+      else if (off === 0x13 || off === 0x14 || off === 0x4b || off === 0x4c) out += 'o';
+      else if (off === 0x15 || off === 0x16 || off === 0x58 || off === 0x59) out += 'k';
+      else if (off === 0x17 || off === 0x18 || off === 0x5a) out += 'g';
+      else if (off === 0x1a || off === 0x1b) out += 'c';
+      else if (off === 0x1c || off === 0x1d || off === 0x5b) out += 'j';
+      else if (off === 0x1f || off === 0x20 || off === 0x24 || off === 0x25) out += 't';
+      else if (off === 0x21 || off === 0x22 || off === 0x26 || off === 0x27) out += 'd';
+      else if (off === 0x19 || off === 0x1e || off === 0x23 || off === 0x28 || off === 0x02 || off === 0x70) out += 'n';
+      else if (off === 0x2a || off === 0x2b || off === 0x5e) out += 'p';
+      else if (off === 0x2c || off === 0x2d) out += 'b';
+      else if (off === 0x2e) out += 'm';
+      else if (off === 0x2f || off === 0x5f) out += 'y';
+      else if (off === 0x30 || off === 0x5c || off === 0x5d) out += 'r';
+      else if (off === 0x32 || off === 0x33) out += 'l';
+      else if (off === 0x35) out += 'v';
+      else if (off === 0x36 || off === 0x37 || off === 0x38) out += 's';
+      else if (off === 0x39) out += 'h';
+    }
+  }
+
+  return out
+    .replace(/ph/g, 'p')
+    .replace(/(sh|ch|kh|gh|jh|th|dh|bh)/g, (m) => m[0])
+    .replace(/w/g, 'v')
+    .replace(/z/g, 'j')
+    .replace(/q/g, 'k')
+    .replace(/([a-z])\1+/g, '$1')
+    .replace(/[aeiou]/g, '');
+}
+
 function isLiveTurnCorruptedOrTruncated(
   expectedText: string,
   rawTranscript: string,
@@ -1222,12 +1285,12 @@ function isLiveTurnCorruptedOrTruncated(
     return true;
   }
   const expectedWords = countWords(expectedText);
-  if (expectedWords < 5) return false;
+  if (expectedWords < 4) return false;
 
   const spokenEstimate = estimateSpokenWordCount(expectedText);
 
   // 2. Clearly cut-off audio (far too short to have spoken the sentence)
-  if (pcmDurationSec < expectedWords * 0.14) {
+  if (pcmDurationSec < expectedWords * 0.16) {
     return true;
   }
 
@@ -1238,16 +1301,51 @@ function isLiveTurnCorruptedOrTruncated(
 
   const spokenClean = cleanLiveTranscriptText(rawTranscript);
   const spokenWords = countWords(spokenClean);
+  if (spokenWords === 0 && expectedWords >= 6 && pcmDurationSec > 2.5) {
+    return true;
+  }
   if (spokenWords > 0) {
-    // Allow natural ASR variance for Hindi/Hinglish compound words & spoken numbers,
-    // while still catching genuine repetitions or mid-sentence truncation.
-    if (spokenWords > spokenEstimate * 1.75) return true;
+    // Catch repetitions, greetings/preamble hallucinations, or truncated endings
+    if (spokenWords > spokenEstimate * 1.55) return true;
     if (
-      expectedWords >= 10 &&
-      spokenWords < expectedWords * 0.55 &&
+      expectedWords >= 6 &&
+      spokenWords < expectedWords * 0.65 &&
       pcmDurationSec < expectedWords * 0.28
     ) {
       return true;
+    }
+
+    // Verify core word overlap between expected script and spoken ASR transcript (supports cross-script Hinglish)
+    if (expectedWords >= 5 && spokenWords >= 4) {
+      const norm = (s: string) =>
+        s
+          .normalize('NFKD')
+          .toLowerCase()
+          .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+          .split(/\s+/)
+          .filter((w) => w.length >= 2);
+      const expWords = norm(expectedText).filter((w) => w.length >= 3);
+      const spkWords = norm(spokenClean);
+      const spkSet = new Set(spkWords);
+      const spkSkelSet = new Set(
+        spkWords.map((w) => indicAndLatinPhoneticSkeleton(w).replace(/v/g, 'b')).filter((k) => k.length >= 2),
+      );
+      if (expWords.length >= 4 && spkSet.size >= 3) {
+        let hits = 0;
+        for (const t of expWords) {
+          if (spkSet.has(t)) {
+            hits++;
+            continue;
+          }
+          const skel = indicAndLatinPhoneticSkeleton(t).replace(/v/g, 'b');
+          if (skel.length >= 2 && spkSkelSet.has(skel)) {
+            hits++;
+          }
+        }
+        if (hits / expWords.length < 0.42) {
+          return true;
+        }
+      }
     }
   }
   return false;
@@ -1464,8 +1562,10 @@ async function synthesizePcmViaLiveApi(params: {
           onmessage: (message: LiveServerMessage) => {
             const sc = message.serverContent;
             if (sc?.outputTranscription?.text) {
+              // Compensate Gemini Live ~1s chunk buffering lag so startSec tracks phrase onset instead of packet end
+              const estimatedBytes = Math.max(0, bytesInTurn - Math.round(PCM_BYTE_RATE * 0.44));
               rawTranscriptChunks.push({
-                startSec: Number((bytesInTurn / PCM_BYTE_RATE).toFixed(3)),
+                startSec: Number((estimatedBytes / PCM_BYTE_RATE).toFixed(3)),
                 text: sc.outputTranscription.text,
               });
               if (pcmChunks.length > 0) bumpIdleTimer(3500);
@@ -1489,7 +1589,7 @@ async function synthesizePcmViaLiveApi(params: {
             if (sc?.turnComplete) {
               finish();
             } else if ((sc as { generationComplete?: boolean } | undefined)?.generationComplete && pcmChunks.length > 0) {
-              bumpIdleTimer(900);
+              bumpIdleTimer(1200);
             }
           },
           onerror: (ev: unknown) => {
@@ -1574,7 +1674,7 @@ async function synthesizeScenesIndividuallyViaLiveApi(params: {
   for (let i = 0; i < params.segments.length; i++) {
     const seg = params.segments[i].trim();
     if (!seg) continue;
-    const cacheKey = `v4_${trimTag}::${safeVoice}::${safeStyle}::${seg}`;
+    const cacheKey = `v5_${trimTag}::${safeVoice}::${safeStyle}::${seg}`;
     const cached = readCachedTts(cacheKey);
     if (cached) {
       resultsByIndex.set(i, {
@@ -1636,8 +1736,10 @@ async function synthesizeScenesIndividuallyViaLiveApi(params: {
         onmessage: (message: LiveServerMessage) => {
           const sc = message.serverContent;
           if (sc?.outputTranscription?.text) {
+            // Compensate Gemini Live ~1s chunk buffering lag so startSec tracks phrase onset instead of packet end
+            const estimatedBytes = Math.max(0, bytesInTurn - Math.round(PCM_BYTE_RATE * 0.44));
             activeTranscriptChunks.push({
-              startSec: Number((bytesInTurn / PCM_BYTE_RATE).toFixed(3)),
+              startSec: Number((estimatedBytes / PCM_BYTE_RATE).toFixed(3)),
               text: sc.outputTranscription.text,
             });
             if (activeChunks.length > 0) activeBumpIdle?.(3500);
@@ -1668,7 +1770,7 @@ async function synthesizeScenesIndividuallyViaLiveApi(params: {
             (sc as { generationComplete?: boolean } | undefined)?.generationComplete &&
             activeChunks.length > 0
           ) {
-            activeBumpIdle?.(900);
+            activeBumpIdle?.(1200);
           }
         },
         onerror: (ev: unknown) => {
@@ -1840,7 +1942,7 @@ async function synthesizeScenesIndividuallyViaLiveApi(params: {
         }
 
         const { pcm: edgeTrimmedPcm, trimmedStartSec } = trimPcmSilence(turnResult.pcm, 45, 115);
-        const edgeDurSec = Number((edgeTrimmedPcm.length / PCM_BYTE_RATE).toFixed(2));
+        const edgeDurSec = Number((edgeTrimmedPcm.length / PCM_BYTE_RATE).toFixed(3));
         const shiftedChunks = shiftAndCleanTranscriptChunks(
           turnResult.rawTranscriptChunks,
           trimmedStartSec,
@@ -1851,7 +1953,7 @@ async function synthesizeScenesIndividuallyViaLiveApi(params: {
           : { pcm: edgeTrimmedPcm, transcriptChunks: shiftedChunks };
         const finalPcm = compacted.pcm;
         const wavBuffer = wrapPcmInCanonicalWav(finalPcm);
-        const durationSec = Number((finalPcm.length / PCM_BYTE_RATE).toFixed(2));
+        const durationSec = Number((finalPcm.length / PCM_BYTE_RATE).toFixed(3));
         const transcriptChunks = compacted.transcriptChunks;
         const entry: CachedTtsEntry = {
           audioBase64: wavBuffer.toString('base64'),
@@ -1859,7 +1961,7 @@ async function synthesizeScenesIndividuallyViaLiveApi(params: {
           durationSec,
           transcriptChunks: transcriptChunks.length > 0 ? transcriptChunks : undefined,
         };
-        const cacheKey = `v4_${trimTag}::${safeVoice}::${safeStyle}::${seg}`;
+        const cacheKey = `v5_${trimTag}::${safeVoice}::${safeStyle}::${seg}`;
         writeCachedTts(cacheKey, entry);
         resultsByIndex.set(sceneIndex, {
           sceneIndex,
@@ -1936,7 +2038,7 @@ async function synthesizeSpeechWav(params: {
   const trimDeadAir = params.trimDeadAir !== false;
   const trimTag = trimDeadAir ? 'tight' : 'raw';
 
-  const cacheKey = `v4_${trimTag}::${safeVoice}::${safeStyle}::${cleanText}`;
+  const cacheKey = `v5_${trimTag}::${safeVoice}::${safeStyle}::${cleanText}`;
   const cached = readCachedTts(cacheKey);
   if (cached) {
     return cached;
@@ -2079,7 +2181,7 @@ async function synthesizeSpeechWav(params: {
   }
 
   const { pcm: trimmedPcm, trimmedStartSec } = trimPcmSilence(pcmBuffer, 45, 115);
-  const edgeDurSec = Number((trimmedPcm.length / PCM_BYTE_RATE).toFixed(2));
+  const edgeDurSec = Number((trimmedPcm.length / PCM_BYTE_RATE).toFixed(3));
   const shiftedChunks = shiftAndCleanTranscriptChunks(
     liveRawTranscriptChunks,
     trimmedStartSec,
@@ -2090,7 +2192,7 @@ async function synthesizeSpeechWav(params: {
     : { pcm: trimmedPcm, transcriptChunks: shiftedChunks };
   const finalPcm = compacted.pcm;
   const wavBuffer = wrapPcmInCanonicalWav(finalPcm);
-  const durationSec = Number((finalPcm.length / PCM_BYTE_RATE).toFixed(2));
+  const durationSec = Number((finalPcm.length / PCM_BYTE_RATE).toFixed(3));
   const transcriptChunks = compacted.transcriptChunks;
   const result: CachedTtsEntry = {
     audioBase64: wavBuffer.toString('base64'),
@@ -2262,13 +2364,13 @@ const storyboardModelCooldownUntil = new Map<string, { until: number; reason: 'q
 
 async function createApp() {
   const app = express();
-  app.use(express.json({ limit: '25mb' }));
+  app.use(express.json({ limit: '50mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
   });
 
-  // 1. Storyboard generation from user script (supports short reels AND long 10-20+ minute scripts via multi-chapter chunking)
+  // 1. Storyboard generation from user script (supports short reels AND long 30-min scripts via multi-chapter chunking)
   app.post('/api/storyboard', async (req, res) => {
     try {
       const {
@@ -2277,6 +2379,7 @@ async function createApp() {
         visualStylePreset = 'auto',
         customStylePrompt = '',
         parsedCues = [],
+        excludePhotoUrls = [],
         aspectRatio = '16:9',
         chapterIndex,
         totalChapters: requestedTotalChapters,
@@ -2286,6 +2389,7 @@ async function createApp() {
         visualStylePreset?: string;
         customStylePrompt?: string;
         parsedCues?: string[];
+        excludePhotoUrls?: string[];
         aspectRatio?: string;
         chapterIndex?: number;
         totalChapters?: number;
@@ -2294,6 +2398,17 @@ async function createApp() {
       if (!script || typeof script !== 'string' || script.trim().length < 10) {
         return res.status(400).json({ error: 'Please provide a script with at least 10 characters.' });
       }
+
+      // Defense-in-depth: strip any visual/stage directions even if caller skipped client parser
+      const serverParsed = parseUniversalScript(script);
+      const effectiveScript =
+        serverParsed.spokenScript.trim().length >= 10 ? serverParsed.spokenScript : script.trim();
+      const mergedParsedCues = Array.from(
+        new Set([
+          ...(Array.isArray(parsedCues) ? parsedCues : []),
+          ...serverParsed.visualCues,
+        ].filter((c): c is string => typeof c === 'string' && c.trim().length >= 2)),
+      );
 
       const styleThemeDesc =
         visualStylePreset === 'stickman-explainer'
@@ -2316,8 +2431,8 @@ async function createApp() {
           : 'Break the provided script section into a complete sequence of tight, punchy video scenes (about 1 scene per 1-2 sentences, ~12-28 words per scene, 3 to 9 seconds each — create as many scenes as needed to cover 100% of this section without summarizing or skipping ANY line).';
 
       const cueNote =
-        Array.isArray(parsedCues) && parsedCues.length > 0
-          ? `\nScreenplay Stage Directions detected (NEVER speak these aloud, use ONLY to inspire visual scenes): ${parsedCues.slice(0, 12).join(' | ')}`
+        mergedParsedCues.length > 0
+          ? `\nVisual / Stage Directions detected (NEVER include these in "narration" or "subtitleText"; use ONLY to drive brollQuery/storyMotion/stickman): ${mergedParsedCues.slice(0, 60).join(' | ')}`
           : '';
 
       const mixGuidance =
@@ -2335,8 +2450,8 @@ async function createApp() {
 ${pacingRule}
 Theme Rule: ${styleThemeDesc}${cueNote}
 Rules:
-1. Preserve the user's complete narrative message, language, AND exact writing alphabet (Romanized Hinglish stays Romanized, Devanagari stays Devanagari, English stays English). Strip ALL screenplay stage directions (EXT., INT., NARRATOR (V.O.), FADE TO BLACK, CUT TO, parentheticals like (beat), [SFX]) and markdown formatting so ONLY pure spoken dialogue remains in "narration".
-2. "subtitleText" must match "narration" word-for-word (zero brackets, asterisks, or stage directions).
+1. Preserve the user's complete spoken narrative message, language, AND exact writing alphabet (Romanized Hinglish stays Romanized, Devanagari stays Devanagari, English stays English). NEVER place visual descriptions, camera/shot instructions, B-Roll cues, timestamps, "Visual:", "Scene:", "B-Roll:", "Camera:", "On screen:", EXT./INT., NARRATOR (V.O.), FADE TO BLACK, bracketed [...], parenthetical stage cues, or markdown symbols inside "narration" or "subtitleText" — ONLY pure spoken voiceover words belong there.
+2. "subtitleText" MUST match "narration" word-for-word identically.
 3. ${mixGuidance}
 4. SCENE-TO-VISUAL RELEVANCE IS #1: Set "visualFocus" to:
    - "person" for a specific real person -> set "celebrityName" to their canonical full name. Never invent names.
@@ -2784,7 +2899,7 @@ Rules:
 
       // Use ~440-word chapters if a caller sends an unchunked long script; client waves send ~320-word chapters
       // so each HTTP call finishes well inside proxy timeouts.
-      const chapters = splitScriptIntoChapters(script, 440);
+      const chapters = splitScriptIntoChapters(effectiveScript, 440);
       const effectiveTotalChapters =
         chapters.length === 1 &&
         typeof requestedTotalChapters === 'number' &&
@@ -2810,7 +2925,27 @@ Rules:
       }
 
       const firstChapter = chapterResults[0];
-      const mergedScenes = chapterResults.flatMap((ch) => ch.scenes ?? []);
+      const rawMergedScenes = chapterResults.flatMap((ch) => ch.scenes ?? []);
+      const mergedScenes = rawMergedScenes
+        .map((sc) => {
+          const cleanNarr = sanitizeSpokenLine(sc.narration || '');
+          const cleanSub = sanitizeSpokenLine(sc.subtitleText || '');
+          const finalSpoken = cleanNarr || cleanSub;
+          if (!finalSpoken) return null;
+          // Force subtitleText word-for-word equal to spoken narration so captions never diverge from TTS audio
+          return {
+            ...sc,
+            narration: finalSpoken,
+            subtitleText: finalSpoken,
+          };
+        })
+        .filter((sc): sc is NonNullable<typeof sc> => Boolean(sc));
+
+      if (mergedScenes.length === 0) {
+        return res.status(400).json({
+          error: 'Only visual stage directions were found — please add spoken narration lines.',
+        });
+      }
 
       // Fetch real Wikimedia celebrity portraits AND relevance-verified documentary B-roll photos
       const uniqueCelebs = Array.from(
@@ -2885,10 +3020,21 @@ Rules:
         );
       }
 
-      // Assign distinct high-relevance photo variants (rotating across only the top 4 verified matches)
+      // Assign distinct high-relevance photo variants (preferring never-before-used URLs across chapters)
       const mediaUsageCount = new Map<string, number>();
+      const globallyUsedUrls = new Set<string>(
+        Array.isArray(excludePhotoUrls)
+          ? excludePhotoUrls.filter((u): u is string => typeof u === 'string' && u.length > 0)
+          : [],
+      );
       const pickDistinct = (poolKey: string, candidates: PhotoCandidate[]): PhotoCandidate | undefined => {
         if (candidates.length === 0) return undefined;
+        const fresh = candidates.find((c) => !globallyUsedUrls.has(c.proxyUrl) && !globallyUsedUrls.has(c.url));
+        if (fresh) {
+          globallyUsedUrls.add(fresh.proxyUrl);
+          globallyUsedUrls.add(fresh.url);
+          return fresh;
+        }
         const topPool = candidates.slice(0, Math.min(candidates.length, 4));
         const usageIdx = mediaUsageCount.get(poolKey) ?? 0;
         mediaUsageCount.set(poolKey, usageIdx + 1);
@@ -3114,7 +3260,8 @@ Rules:
         return res.status(400).json({ error: 'Narration text is required for voiceover generation.' });
       }
 
-      const result = await synthesizeSpeechWav({ text, voiceName, style, trimDeadAir });
+      const cleanSpoken = sanitizeSpokenLine(text) || text.trim();
+      const result = await synthesizeSpeechWav({ text: cleanSpoken, voiceName, style, trimDeadAir });
       res.json(result);
     } catch (err) {
       const formatted = formatGeminiError(err);
@@ -3151,7 +3298,8 @@ Rules:
       }
 
       const cleaned = segments.map((s) => (typeof s === 'string' ? s.trim() : ''));
-      if (cleaned.every((s) => !s)) {
+      const sanitizedSegments = cleaned.map((seg) => sanitizeSpokenLine(seg) || seg);
+      if (sanitizedSegments.every((s) => !s)) {
         return res.status(400).json({ error: 'Narration segments cannot be empty.' });
       }
 
@@ -3161,7 +3309,7 @@ Rules:
       if (!liveCooldown || liveCooldown.until <= Date.now()) {
         try {
           const sceneClips = await synthesizeScenesIndividuallyViaLiveApi({
-            segments: cleaned,
+            segments: sanitizedSegments,
             voiceName,
             style,
             trimDeadAir,
@@ -3176,7 +3324,7 @@ Rules:
           });
         } catch (liveErr) {
           const liveMsg = liveErr instanceof Error ? liveErr.message : String(liveErr);
-          console.warn('Per-scene gemini-4-live batch failed, falling back to chunked TTS:', liveMsg);
+          console.warn('Per-scene gemini-4-live batch failed, falling back to per-scene standard TTS:', liveMsg);
           if (liveMsg.includes('429') || liveMsg.includes('RESOURCE_EXHAUSTED')) {
             modelCooldownUntil.set('gemini-4-live', {
               until: Date.now() + 60 * 1000,
@@ -3186,58 +3334,50 @@ Rules:
         }
       }
 
-      // Fallback path: chunked standard Gemini TTS
-      const indexGroups = groupSegmentsIntoChunks(cleaned, 180);
-      const batchStyle = `${style.trim()}. Read every paragraph completely from start to finish and pause clearly between paragraphs.`;
-
-      const outputChunks: Array<{
-        sceneIndices: number[];
+      // Fallback path: synthesize EVERY scene individually with standard TTS so scene boundaries
+      // and subtitle timings stay 100% locked (zero heuristic multi-scene audio slicing drift).
+      const fallbackClips: Array<{
+        sceneIndex: number;
         audioBase64: string;
         mimeType: string;
         durationSec: number;
+        transcriptChunks?: TranscriptChunkServer[];
       }> = [];
 
-      const synthesizeGroup = async (indices: number[], allowSplit: boolean): Promise<void> => {
-        const texts = indices.map((i) => cleaned[i]).filter(Boolean);
-        if (texts.length === 0) return;
+      const nonEmptyIndices = sanitizedSegments
+        .map((seg, idx) => (seg.trim().length > 0 ? idx : -1))
+        .filter((idx) => idx >= 0);
 
-        const combinedText = texts.join('\n\n');
-        const totalWords = countWords(combinedText);
-        const wav = await synthesizeSpeechWav({
-          text: combinedText,
-          voiceName,
-          style: batchStyle,
-          trimDeadAir,
-        });
-
-        const minExpectedSec = totalWords >= 25 ? totalWords * 0.16 : 0;
-        if (allowSplit && indices.length > 1 && wav.durationSec < minExpectedSec) {
-          const mid = Math.ceil(indices.length / 2);
-          await synthesizeGroup(indices.slice(0, mid), false);
-          await synthesizeGroup(indices.slice(mid), false);
-          return;
-        }
-
-        outputChunks.push({
-          sceneIndices: indices,
-          audioBase64: wav.audioBase64,
-          mimeType: wav.mimeType,
-          durationSec: wav.durationSec,
-        });
-      };
-
-      for (const group of indexGroups) {
-        await synthesizeGroup(group, true);
+      for (let i = 0; i < nonEmptyIndices.length; i += 2) {
+        const pair = nonEmptyIndices.slice(i, i + 2);
+        const pairResults = await Promise.all(
+          pair.map(async (sceneIdx) => {
+            const wav = await synthesizeSpeechWav({
+              text: sanitizedSegments[sceneIdx],
+              voiceName,
+              style,
+              trimDeadAir,
+            });
+            return {
+              sceneIndex: sceneIdx,
+              audioBase64: wav.audioBase64,
+              mimeType: wav.mimeType,
+              durationSec: wav.durationSec,
+              transcriptChunks: wav.transcriptChunks,
+            };
+          }),
+        );
+        fallbackClips.push(...pairResults);
       }
 
+      fallbackClips.sort((a, b) => a.sceneIndex - b.sceneIndex);
       const totalDurationSec = Number(
-        outputChunks.reduce((sum, c) => sum + c.durationSec, 0).toFixed(2),
+        fallbackClips.reduce((sum, c) => sum + c.durationSec, 0).toFixed(2),
       );
 
       res.json({
-        chunks: outputChunks,
+        sceneClips: fallbackClips,
         totalDurationSec,
-        audioBase64: outputChunks.length === 1 ? outputChunks[0].audioBase64 : undefined,
         mimeType: 'audio/wav',
       });
     } catch (err) {
@@ -3304,7 +3444,7 @@ Rules:
     }
   });
 
-  // 7. Built-in AI Script Writer with immediate 3-second retention hook
+  // 7. Built-in AI Script Writer with immediate 3-second retention hook & multi-act support up to 30 min
   app.post('/api/script-writer', async (req, res) => {
     try {
       const {
@@ -3313,16 +3453,178 @@ Rules:
         targetDuration = '60s',
         language = 'English',
         format = 'narration',
+        action = 'single',
+        sectionTitle = '',
+        sectionSummary = '',
+        sectionIndex = 0,
+        totalSections = 1,
+        previousEnding = '',
+        sectionWordTarget = 480,
       } = req.body as {
         topic?: string;
         tone?: string;
         targetDuration?: string;
         language?: string;
         format?: 'narration' | 'screenplay';
+        action?: 'single' | 'outline' | 'section';
+        sectionTitle?: string;
+        sectionSummary?: string;
+        sectionIndex?: number;
+        totalSections?: number;
+        previousEnding?: string;
+        sectionWordTarget?: number;
       };
 
       if (!topic || typeof topic !== 'string' || topic.trim().length < 3) {
         return res.status(400).json({ error: 'Please enter a topic idea first.' });
+      }
+
+      const formatRule =
+        format === 'screenplay'
+          ? 'Format cleanly with short [VISUAL: concise visual/camera direction] lines on their own line followed by NARRATOR (V.O.): pure spoken lines on separate lines. NEVER write untagged visual/camera descriptions without [VISUAL: ...] brackets, and NEVER place visual cues inside spoken narration lines.'
+          : 'Write clean spoken paragraphs with zero stage directions, zero visual/camera instructions, and one thought per line so every line flows smoothly when narrated.';
+
+      const models = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'] as const;
+
+      if (action === 'outline') {
+        const planConfig =
+          targetDuration === '30min'
+            ? { actCount: 9, wordsPerAct: 500, totalDesc: '30-minute (~4,500 words)' }
+            : targetDuration === '20min'
+              ? { actCount: 6, wordsPerAct: 500, totalDesc: '20-minute (~3,000 words)' }
+              : { actCount: 4, wordsPerAct: 420, totalDesc: '10-minute (~1,600 words)' };
+
+        const outlineSchema = {
+          type: Type.OBJECT,
+          properties: {
+            title: { type: Type.STRING },
+            hookPreview: { type: Type.STRING },
+            sections: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  title: { type: Type.STRING },
+                  summary: { type: Type.STRING },
+                },
+                required: ['title', 'summary'],
+              },
+            },
+          },
+          required: ['title', 'hookPreview', 'sections'],
+        };
+
+        const outlinePrompt = `Plan a captivating ${planConfig.totalDesc} YouTube video script outline on: "${topic.trim()}".
+Tone: ${tone}
+Language: ${language}
+Return EXACTLY ${planConfig.actCount} distinct, non-repetitive story acts/chapters covering the subject in rich factual and narrative depth from opening hook to payoff.
+Keep "hookPreview" as an explosive 8-12 word 3-second opening hook.`;
+
+        let outlineResult: {
+          title: string;
+          hookPreview: string;
+          sections: Array<{ title: string; summary: string }>;
+        } | null = null;
+        let lastErr: unknown = null;
+
+        for (const model of models) {
+          try {
+            const interaction = await getAi().interactions.create({
+              model,
+              input: outlinePrompt,
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: outlineSchema,
+              },
+              store: false,
+            });
+            const raw = (interaction.output_text || '').trim();
+            if (raw) {
+              outlineResult = parseStoryboardJson(raw);
+              if (outlineResult?.sections?.length) break;
+            }
+          } catch (err) {
+            lastErr = err;
+          }
+        }
+
+        if (!outlineResult?.sections?.length) {
+          throw lastErr || new Error('Could not plan long-form script outline.');
+        }
+
+        return res.json({
+          title: outlineResult.title || topic.trim().slice(0, 60),
+          hookPreview: outlineResult.hookPreview || '',
+          sections: outlineResult.sections.slice(0, planConfig.actCount).map((s) => ({
+            title: s.title,
+            summary: s.summary,
+            wordTarget: planConfig.wordsPerAct,
+          })),
+        });
+      }
+
+      if (action === 'section') {
+        const isFirst = sectionIndex === 0;
+        const isLast = sectionIndex >= totalSections - 1;
+        const safeTarget = Math.max(250, Math.min(700, Number(sectionWordTarget) || 480));
+        const sectionSchema = {
+          type: Type.OBJECT,
+          properties: {
+            script: { type: Type.STRING },
+          },
+          required: ['script'],
+        };
+
+        const continuityNote = previousEnding.trim()
+          ? `Continue seamlessly right after this closing thought (never repeat it or say "welcome back"): "${previousEnding.trim().slice(-260)}"`
+          : '';
+
+        const sectionPrompt = `Write Act ${sectionIndex + 1} of ${totalSections} for a long-form YouTube script on: "${topic.trim()}".
+Act Focus: "${sectionTitle}" — ${sectionSummary}
+Tone: ${tone}
+Language: ${language}
+Target length for this act: ${safeTarget - 40} to ${safeTarget + 60} spoken words.
+${formatRule}
+${continuityNote}
+
+Rules:
+- ${isFirst ? 'Start immediately with an explosive, scroll-stopping 3-second opening hook (first 8-12 words) — zero channel greetings.' : 'Open directly inside the action of this act with strong momentum (no meta-intros like "In this part" or "Next up").'}
+- ${isLast ? 'Close with a powerful, memorable final payoff.' : 'End smoothly on a bridge into the next act without wrapping up the entire video.'}
+- Include concrete details, vivid examples, and crisp spoken cadence.`;
+
+        let sectionResult: { script: string } | null = null;
+        let lastErr: unknown = null;
+
+        for (const model of models) {
+          try {
+            const interaction = await getAi().interactions.create({
+              model,
+              input: sectionPrompt,
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: sectionSchema,
+              },
+              store: false,
+            });
+            const raw = (interaction.output_text || '').trim();
+            if (raw) {
+              sectionResult = parseStoryboardJson<{ script: string }>(raw);
+              if (sectionResult?.script?.trim()) break;
+            }
+          } catch (err) {
+            lastErr = err;
+          }
+        }
+
+        if (!sectionResult?.script?.trim()) {
+          throw lastErr || new Error(`Could not draft script section ${sectionIndex + 1}.`);
+        }
+
+        return res.json({
+          script: sectionResult.script.trim(),
+        });
       }
 
       const targetWords =
@@ -3332,12 +3634,7 @@ Rules:
             ? '145 to 175 words'
             : targetDuration === '2min'
               ? '280 to 330 words'
-              : '650 to 800 words';
-
-      const formatRule =
-        format === 'screenplay'
-          ? 'Format as a crisp screenplay with short EXT./INT. scene headers and NARRATOR (V.O.): lines.'
-          : 'Write clean spoken paragraphs with one thought per line so every line flows smoothly when narrated.';
+              : '700 to 850 words';
 
       const writerSchema = {
         type: Type.OBJECT,
@@ -3361,7 +3658,6 @@ Critical rule:
 - Make every sentence concrete, vivid, and rhythmic for voiceover.`;
 
       let result: { title: string; hookPreview: string; script: string } | null = null;
-      const models = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'] as const;
       let lastErr: unknown = null;
 
       for (const model of models) {
@@ -3533,6 +3829,22 @@ Critical rule:
           : `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
       };
 
+      const totalVideoDurSec = scenes.reduce(
+        (sum, sc) => sum + Math.max(0.5, Number(sc.duration) || 3),
+        0,
+      );
+      // Scale chapter pacing cleanly up to 30+ minute videos so timestamps stay scannable (~18-24 chapters max)
+      const adaptiveMinGap =
+        totalVideoDurSec > 1080
+          ? 90
+          : totalVideoDurSec > 480
+            ? 55
+            : totalVideoDurSec > 150
+              ? 25
+              : scenes.length > 10
+                ? 10
+                : 0;
+
       const chapterRows: Array<{ timestamp: string; defaultLabel: string; snippet: string }> = [];
       let lastChapterStart = -999;
       scenes.forEach((sc, idx) => {
@@ -3540,9 +3852,7 @@ Critical rule:
         const rawLabel = (sc.headline || sc.photoCaption || '').trim();
         const words = (sc.narration || '').trim().split(/\s+/).filter(Boolean);
         const snippet = words.slice(0, 7).join(' ');
-        // Create clean chapters: always include 00:00 intro, then pace chapters at >=8s intervals or every scene if short
-        const minGap = scenes.length > 10 ? 10 : 0;
-        if (idx === 0 || cursorSec - lastChapterStart >= minGap) {
+        if (idx === 0 || cursorSec - lastChapterStart >= adaptiveMinGap) {
           chapterRows.push({
             timestamp: formatChapterTs(cursorSec),
             defaultLabel: idx === 0 ? 'Hook & Introduction' : rawLabel || snippet || `Scene ${idx + 1}`,
@@ -3574,11 +3884,16 @@ Critical rule:
         required: ['titles', 'chapterTitles', 'summaryParagraph', 'tags', 'thumbnailPrompt'],
       };
 
+      const scriptSample =
+        script.length <= 2600
+          ? script
+          : `${script.slice(0, 1000)}\n...\n${script.slice(Math.floor(script.length * 0.45), Math.floor(script.length * 0.45) + 800)}\n...\n${script.slice(-800)}`;
+
       const prompt = `Create a complete high-CTR YouTube Upload Kit for this video.
 Working Title: ${title}
 Visual Style: ${visualStylePreset}
 Script excerpt:
-${script.slice(0, 2200)}
+${scriptSample}
 
 Chapters to name accurately (return exactly ${chapterRows.length} concise 2-5 word chapter titles in order):
 ${chapterRows.map((c, i) => `${i + 1}. [${c.timestamp}] ${c.defaultLabel} — "${c.snippet}"`).join('\n')}
@@ -3730,8 +4045,14 @@ Requirements:
         if (!isValidJobId(jobId)) {
           return res.status(400).json({ error: 'Invalid render job ID.' });
         }
+        const append = req.query.append === '1' || req.query.append === 'true';
+        const rawOffset = req.query.offset;
+        const offsetByte =
+          typeof rawOffset === 'string' && /^\d+$/.test(rawOffset)
+            ? Number(rawOffset)
+            : undefined;
         const wavBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || []);
-        const out = saveJobMasterAudio(jobId, wavBuffer);
+        const out = saveJobMasterAudio(jobId, wavBuffer, append, offsetByte);
         res.json(out);
       } catch (err) {
         res.status(400).json({

@@ -97,13 +97,13 @@ export function renderSubtitles(
   const offsetSec = (settings.syncOffsetMs ?? 0) / 1000;
   const effectiveTime = Math.max(0, localTimeSec + offsetSec);
 
-  // Pick the cue currently being spoken (hold previous cue across silent pauses until right before next cue speaks)
+  // Pick the cue currently being spoken (switch 35ms before next cue's first word speaks)
   let activeCue = cues[0];
   for (let i = 0; i < cues.length; i++) {
     const cue = cues[i];
     const nextCue = cues[i + 1];
     const cueEndBoundary = nextCue
-      ? Math.max(cue.endSec, nextCue.startSec - 0.06)
+      ? Math.max(cue.startSec, nextCue.startSec - 0.035)
       : Infinity;
     if (effectiveTime <= cueEndBoundary) {
       activeCue = cue;
@@ -112,13 +112,13 @@ export function renderSubtitles(
     activeCue = cue;
   }
 
-  // Pick active word inside the cue without early overlap
+  // Pick active word inside the cue so next word always ignites immediately at startSec - 0.012
   let activeWordIdx = -1;
   for (let i = 0; i < activeCue.words.length; i++) {
     const w = activeCue.words[i];
     const nextW = activeCue.words[i + 1];
-    const wordEnd = nextW ? Math.max(w.endSec, nextW.startSec - 0.02) : w.endSec + 0.14;
-    if (effectiveTime >= w.startSec - 0.02 && effectiveTime <= wordEnd) {
+    const wordEnd = nextW ? nextW.startSec - 0.012 : w.endSec + 0.14;
+    if (effectiveTime >= w.startSec - 0.012 && effectiveTime < wordEnd) {
       activeWordIdx = i;
       break;
     }
@@ -129,9 +129,10 @@ export function renderSubtitles(
   }
 
   const baseDim = Math.min(width, height);
+  const resScale = Math.max(0.5, baseDim / 720);
   const isVertical = height > width;
   const sizeMul = settings.size === 'small' ? 0.044 : settings.size === 'large' ? 0.068 : 0.055;
-  let fontSize = Math.round(Math.max(20, baseDim * sizeMul));
+  let fontSize = Math.round(Math.max(20 * resScale, baseDim * sizeMul));
 
   const fontWeight =
     settings.preset === 'creator-pop'
@@ -161,7 +162,7 @@ export function renderSubtitles(
     ...displayWords.map((w) => ctx.measureText(w.label).width),
   );
   if (longestWordW > maxLineWidth && longestWordW > 0) {
-    fontSize = Math.max(16, Math.floor(fontSize * (maxLineWidth / longestWordW) * 0.94));
+    fontSize = Math.max(16 * resScale, Math.floor(fontSize * (maxLineWidth / longestWordW) * 0.94));
     ctx.font = `${fontWeight} ${fontSize}px ${fontFamily}`;
   }
 
@@ -211,7 +212,7 @@ export function renderSubtitles(
       startY - lineHeight / 2 - padY,
       widest + padX * 2,
       totalBlockH + padY * 2,
-      10,
+      10 * resScale,
     );
     ctx.fill();
   }
@@ -234,12 +235,12 @@ export function renderSubtitles(
           ctx.scale(1.07, 1.07);
           ctx.translate(-(x + wordW / 2), -y);
         }
-        ctx.lineWidth = Math.max(5, fontSize * 0.16);
+        ctx.lineWidth = Math.max(5 * resScale, fontSize * 0.16);
         ctx.strokeStyle = 'rgba(0, 0, 0, 0.92)';
         ctx.lineJoin = 'round';
         ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
-        ctx.shadowBlur = 12;
-        ctx.shadowOffsetY = 3;
+        ctx.shadowBlur = 12 * resScale;
+        ctx.shadowOffsetY = 3 * resScale;
         ctx.strokeText(word.label, x, y);
         ctx.shadowBlur = 0;
         ctx.shadowOffsetY = 0;
@@ -251,8 +252,8 @@ export function renderSubtitles(
         ctx.fillText(word.label, x, y);
       } else if (settings.preset === 'cinema-classic') {
         ctx.shadowColor = 'rgba(0, 0, 0, 0.85)';
-        ctx.shadowBlur = 14;
-        ctx.shadowOffsetY = 2;
+        ctx.shadowBlur = 14 * resScale;
+        ctx.shadowOffsetY = 2 * resScale;
         ctx.fillStyle = highlight ? settings.accentColor : '#FBF9F5';
         ctx.fillText(word.label, x, y);
         ctx.shadowBlur = 0;
@@ -263,7 +264,7 @@ export function renderSubtitles(
           ctx.fillText(word.label, x, y);
         } else {
           ctx.shadowColor = 'rgba(0, 0, 0, 0.7)';
-          ctx.shadowBlur = 10;
+          ctx.shadowBlur = 10 * resScale;
           ctx.fillStyle = highlight ? settings.accentColor : '#F4F6F8';
           ctx.fillText(word.label, x, y);
           ctx.shadowBlur = 0;

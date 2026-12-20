@@ -19,9 +19,70 @@ const DIGIT_WORDS: Record<string, number> = {
 function normalizeToken(raw: string): string {
   return raw
     .normalize('NFKD')
-    .replace(/\u093C/g, '') // strip Hindi nukta so ज़मीन === जमीन
+    .replace(/[\u093C\u09BC\u0A3C]/g, '') // strip Indic nukta so ज़मीन === जमीन
     .toLowerCase()
     .replace(/[^\p{L}\p{N}]/gu, '');
+}
+
+/**
+ * Produces a cross-script consonant phonetic skeleton supporting Latin (English/Hinglish),
+ * Devanagari, Bengali, and Gurmukhi so ASR script switches remain tightly aligned.
+ */
+function indicAndLatinPhoneticSkeleton(raw: string): string {
+  const norm = raw
+    .normalize('NFKD')
+    .replace(/[\u093C\u09BC\u0A3C\u09CD\u0A4D]/g, '')
+    .toLowerCase();
+
+  let out = '';
+  for (let i = 0; i < norm.length; i++) {
+    const cp = norm.codePointAt(i)!;
+    if (cp > 0xffff) i++;
+
+    if ((cp >= 0x30 && cp <= 0x39) || (cp >= 0x61 && cp <= 0x7a)) {
+      out += String.fromCharCode(cp);
+      continue;
+    }
+
+    let off = -1;
+    if (cp >= 0x0900 && cp <= 0x097f) off = cp - 0x0900;
+    else if (cp >= 0x0980 && cp <= 0x09ff) off = cp - 0x0980;
+    else if (cp >= 0x0a00 && cp <= 0x0a7f) off = cp - 0x0a00;
+
+    if (off >= 0) {
+      if (off >= 0x66 && off <= 0x6f) out += String(off - 0x66);
+      else if (off === 0x05 || off === 0x06) out += 'a';
+      else if (off === 0x07 || off === 0x08 || off === 0x3f || off === 0x40) out += 'i';
+      else if (off === 0x09 || off === 0x0a || off === 0x41 || off === 0x42) out += 'u';
+      else if (off === 0x0f || off === 0x10 || off === 0x47 || off === 0x48) out += 'e';
+      else if (off === 0x13 || off === 0x14 || off === 0x4b || off === 0x4c) out += 'o';
+      else if (off === 0x15 || off === 0x16 || off === 0x58 || off === 0x59) out += 'k';
+      else if (off === 0x17 || off === 0x18 || off === 0x5a) out += 'g';
+      else if (off === 0x1a || off === 0x1b) out += 'c';
+      else if (off === 0x1c || off === 0x1d || off === 0x5b) out += 'j';
+      else if (off === 0x1f || off === 0x20 || off === 0x24 || off === 0x25) out += 't';
+      else if (off === 0x21 || off === 0x22 || off === 0x26 || off === 0x27) out += 'd';
+      else if (off === 0x19 || off === 0x1e || off === 0x23 || off === 0x28 || off === 0x02 || off === 0x70) out += 'n';
+      else if (off === 0x2a || off === 0x2b || off === 0x5e) out += 'p';
+      else if (off === 0x2c || off === 0x2d) out += 'b';
+      else if (off === 0x2e) out += 'm';
+      else if (off === 0x2f || off === 0x5f) out += 'y';
+      else if (off === 0x30 || off === 0x5c || off === 0x5d) out += 'r';
+      else if (off === 0x32 || off === 0x33) out += 'l';
+      else if (off === 0x35) out += 'b';
+      else if (off === 0x36 || off === 0x37 || off === 0x38) out += 's';
+      else if (off === 0x39) out += 'h';
+    }
+  }
+
+  return out
+    .replace(/ph/g, 'p')
+    .replace(/(sh|ch|kh|gh|jh|th|dh|bh)/g, (m) => m[0])
+    .replace(/[wv]/g, 'b')
+    .replace(/z/g, 'j')
+    .replace(/q/g, 'k')
+    .replace(/([a-z])\1+/g, '$1')
+    .replace(/[aeiou]/g, '');
 }
 
 /**
@@ -104,7 +165,7 @@ function mapTranscriptBoundariesToTargetWords(
   targetWords: string[],
   chunks: TranscriptChunk[],
   lastVoicedSec: number,
-): Array<{ wordIdx: number; startSec: number }> {
+): { boundaries: Array<{ wordIdx: number; startSec: number }>; matchedRatio: number; coverageRatio: number } {
   const cleanChunks: Array<{ startSec: number; words: string[] }> = [];
   for (const ch of chunks) {
     const cleanedText = (ch.text || '').replace(/<[^>]+>/g, ' ').trim();
@@ -114,6 +175,12 @@ function mapTranscriptBoundariesToTargetWords(
     // If a trailing chunk was flushed right at EOF (at or after lastVoicedSec), merge it into the previous chunk
     if (cleanChunks.length > 0 && ch.startSec >= lastVoicedSec - 0.12) {
       cleanChunks[cleanChunks.length - 1].words.push(...words);
+    } else if (
+      cleanChunks.length > 0 &&
+      Math.abs(ch.startSec - cleanChunks[cleanChunks.length - 1].startSec) < 0.04
+    ) {
+      // Burst-flushed chunks sharing the same timestamp belong in one contiguous chunk
+      cleanChunks[cleanChunks.length - 1].words.push(...words);
     } else {
       cleanChunks.push({
         startSec: Math.max(0, Math.min(lastVoicedSec, ch.startSec)),
@@ -122,7 +189,7 @@ function mapTranscriptBoundariesToTargetWords(
     }
   }
 
-  if (cleanChunks.length < 2) return [];
+  if (cleanChunks.length < 2) return { boundaries: [], matchedRatio: 0, coverageRatio: 0 };
 
   const spokenWords: string[] = [];
   const chunkBoundaries: Array<{ spokenIdx: number; startSec: number }> = [];
@@ -136,27 +203,41 @@ function mapTranscriptBoundariesToTargetWords(
     spokenWords.push(...cleanChunks[c].words);
   }
 
-  if (spokenWords.length === 0 || targetWords.length === 0) return [];
+  if (spokenWords.length === 0 || targetWords.length === 0) {
+    return { boundaries: [], matchedRatio: 0, coverageRatio: 0 };
+  }
 
   const normTarget = targetWords.map(normalizeToken);
   const normSpoken = spokenWords.map(normalizeToken);
+  const skelTarget = normTarget.map(indicAndLatinPhoneticSkeleton);
+  const skelSpoken = normSpoken.map(indicAndLatinPhoneticSkeleton);
   const N = normTarget.length;
   const M = normSpoken.length;
 
   // Safety guard for very long scenes (keep DP compact)
   if (N * M > 40000) {
-    return chunkBoundaries
-      .map((b) => ({
-        wordIdx: Math.round((b.spokenIdx / M) * N),
-        startSec: b.startSec,
-      }))
-      .filter((a) => a.wordIdx > 0 && a.wordIdx < N);
+    return {
+      boundaries: chunkBoundaries
+        .map((b) => ({
+          wordIdx: Math.round((b.spokenIdx / M) * N),
+          startSec: b.startSec,
+        }))
+        .filter((a) => a.wordIdx > 0 && a.wordIdx < N),
+      matchedRatio: Math.min(1, M / Math.max(1, N)),
+      coverageRatio: Math.min(1, M / Math.max(1, N)),
+    };
   }
 
-  const scorePair = (a: string, b: string): number => {
+  const scorePair = (ti: number, sj: number): number => {
+    const a = normTarget[ti];
+    const b = normSpoken[sj];
     if (!a || !b) return 0;
     if (a === b) return 4;
+    const sa = skelTarget[ti];
+    const sb = skelSpoken[sj];
+    if (sa.length >= 2 && sa === sb) return 3;
     if (a.length >= 3 && b.length >= 3 && (a.startsWith(b) || b.startsWith(a))) return 2;
+    if (sa.length === 1 && sa === sb) return 1;
     return -1;
   };
 
@@ -177,9 +258,8 @@ function mapTranscriptBoundariesToTargetWords(
   for (let i = 1; i <= N; i++) {
     const rowOff = i * stride;
     const prevOff = (i - 1) * stride;
-    const tTok = normTarget[i - 1];
     for (let j = 1; j <= M; j++) {
-      const diag = dp[prevOff + (j - 1)] + scorePair(tTok, normSpoken[j - 1]);
+      const diag = dp[prevOff + (j - 1)] + scorePair(i - 1, j - 1);
       const up = dp[prevOff + j] - 1;
       const left = dp[rowOff + (j - 1)] - 1;
       if (diag >= up && diag >= left) {
@@ -195,14 +275,20 @@ function mapTranscriptBoundariesToTargetWords(
     }
   }
 
-  // Backtrack to map each spoken index j -> target word index i
+  // Backtrack to map each spoken index j -> target word index i and track match fidelity
   const spokenToTarget = new Int32Array(M + 1).fill(-1);
   let i = N;
   let j = M;
+  let matchedWordCount = 0;
+  let maxMatchedTargetIdx = 0;
   spokenToTarget[M] = N;
   while (i > 0 || j > 0) {
     const move = dir[i * stride + j];
     if (move === 1 && i > 0 && j > 0) {
+      if (scorePair(i - 1, j - 1) > 0) {
+        matchedWordCount++;
+        if (i > maxMatchedTargetIdx) maxMatchedTargetIdx = i;
+      }
       spokenToTarget[j - 1] = i - 1;
       i--;
       j--;
@@ -234,7 +320,11 @@ function mapTranscriptBoundariesToTargetWords(
     }
   }
 
-  return mapped;
+  return {
+    boundaries: mapped,
+    matchedRatio: matchedWordCount / Math.max(1, N),
+    coverageRatio: maxMatchedTargetIdx / Math.max(1, N),
+  };
 }
 
 /**
@@ -283,8 +373,10 @@ export function computeWordTimingsFromAudio(
     return computeFallbackWordTimings(text, duration);
   }
 
-  // Adaptive VAD threshold with 90ms micro-gap bridging
-  const activeThresh = Math.max(noiseFloor * 2.4 + 0.002, speechPeak * 0.085);
+  // Adaptive VAD threshold: softer edge threshold catches leading/trailing unvoiced consonants (s, f, h, th)
+  // while activeThresh cleanly detects internal pause gaps between phrases.
+  const edgeThresh = Math.max(noiseFloor * 1.85 + 0.001, speechPeak * 0.042);
+  const activeThresh = Math.max(noiseFloor * 2.3 + 0.0018, speechPeak * 0.072);
   const rawVoiced = new Uint8Array(numFrames);
   for (let f = 0; f < numFrames; f++) {
     rawVoiced[f] = rms[f] >= activeThresh ? 1 : 0;
@@ -304,11 +396,21 @@ export function computeWordTimingsFromAudio(
     }
   }
 
-  // Locate actual active speech boundaries
+  // Locate actual active speech boundaries using edgeThresh so quiet opening consonants stay locked
   let firstVoiced = 0;
-  while (firstVoiced < numFrames - 1 && voiced[firstVoiced] === 0) firstVoiced++;
+  while (firstVoiced < numFrames - 1 && rms[firstVoiced] < edgeThresh && voiced[firstVoiced] === 0) {
+    firstVoiced++;
+  }
   let lastVoiced = numFrames - 1;
-  while (lastVoiced > firstVoiced && voiced[lastVoiced] === 0) lastVoiced--;
+  while (lastVoiced > firstVoiced && rms[lastVoiced] < edgeThresh && voiced[lastVoiced] === 0) {
+    lastVoiced--;
+  }
+  for (let f = firstVoiced; f <= Math.min(numFrames - 1, firstVoiced + 3); f++) {
+    if (rms[f] >= edgeThresh) voiced[f] = 1;
+  }
+  for (let f = Math.max(firstVoiced, lastVoiced - 3); f <= lastVoiced; f++) {
+    if (rms[f] >= edgeThresh) voiced[f] = 1;
+  }
 
   if (lastVoiced - firstVoiced < 8) {
     return computeFallbackWordTimings(text, duration);
@@ -377,6 +479,11 @@ export function computeWordTimingsFromAudio(
   }
 
   const wordWeights = words.map(estimateWordSyllables);
+  const cumWordWeight = new Float64Array(words.length + 1);
+  for (let i = 0; i < words.length; i++) {
+    cumWordWeight[i + 1] = cumWordWeight[i] + wordWeights[i];
+  }
+  const totalWordWeight = cumWordWeight[words.length] || 1;
   const usedPauseIndices = new Set<number>();
 
   // Base start & end anchors
@@ -390,40 +497,63 @@ export function computeWordTimingsFromAudio(
     },
   ];
 
-  // Stage 1: Real-time model outputTranscription macro anchors (~1s ground-truth timing)
+  // Stage 1: Real-time model outputTranscription macro anchors, adaptive-lag-corrected & sanity-bounded against
+  // cumulative syllable expectation & real RMS pauses so buffered ASR lag or burst jitter never warps captions.
   if (transcriptChunks && transcriptChunks.length >= 2 && words.length >= 3) {
-    const rawBoundaries = mapTranscriptBoundariesToTargetWords(
+    const { boundaries: rawBoundaries, matchedRatio, coverageRatio } = mapTranscriptBoundariesToTargetWords(
       words,
       transcriptChunks,
       lastVoicedSec,
     );
 
-    let lastVoicedPos = 0;
-    for (const b of rawBoundaries) {
-      // If the word before this transcript boundary has punctuation and an acoustic pause is nearby,
-      // snap the boundary directly to that exact acoustic silence gap!
-      const prevStrength = b.wordIdx > 0 ? getTrailingPauseStrength(words[b.wordIdx - 1]) : 0;
-      let snappedGapIdx = -1;
-      if (prevStrength > 0 && pauses.length > 0) {
-        let bestDist = Infinity;
-        for (let p = 0; p < pauses.length; p++) {
-          if (usedPauseIndices.has(p)) continue;
-          const gap = pauses[p];
-          const delta = gap.startSec - b.startSec;
-          // Transcript chunks slightly lead their 1s audio window, so allow [-0.45s, +0.90s]
-          if (delta >= -0.45 && delta <= 0.90) {
-            const dist = Math.abs(delta);
-            if (dist < bestDist) {
-              bestDist = dist;
+    const lastChunkTime = transcriptChunks[transcriptChunks.length - 1]?.startSec ?? 0;
+    const isTruncatedAsr =
+      matchedRatio < 0.55 ||
+      (coverageRatio < 0.72 && lastChunkTime < lastVoicedSec * 0.65);
+
+    if (!isTruncatedAsr && rawBoundaries.length > 0) {
+      // Self-calibrate any systematic ASR chunk arrival lag against expected voiced timing
+      const lags = rawBoundaries
+        .map((b) => {
+          const expectedV = (cumWordWeight[b.wordIdx] / totalWordWeight) * totalVoiced;
+          return b.startSec - voicedToSec(expectedV);
+        })
+        .sort((a, b) => a - b);
+      const medianLag = lags[Math.floor(lags.length / 2)] ?? 0;
+      const lagCorrectionSec = medianLag > 0.22 ? Math.min(0.48, medianLag - 0.08) : 0;
+
+      let lastVoicedPos = 0;
+      const maxTempoSlack = Math.max(10, totalVoiced * 0.08);
+      const maxPauseSnapSlack = Math.max(22, totalVoiced * 0.24);
+
+      for (const b of rawBoundaries) {
+        const compensatedStartSec = Math.max(firstVoicedSec, b.startSec - lagCorrectionSec);
+        const expectedV = (cumWordWeight[b.wordIdx] / totalWordWeight) * totalVoiced;
+        const prevStrength = b.wordIdx > 0 ? getTrailingPauseStrength(words[b.wordIdx - 1]) : 0;
+
+        let snappedGapIdx = -1;
+        if (prevStrength > 0 && pauses.length > 0) {
+          let bestScore = Infinity;
+          for (let p = 0; p < pauses.length; p++) {
+            if (usedPauseIndices.has(p)) continue;
+            const gap = pauses[p];
+            if (gap.voicedBefore <= lastVoicedPos + 1.5 || gap.voicedBefore >= totalVoiced - 1.5) {
+              continue;
+            }
+            const voicedDist = Math.abs(gap.voicedBefore - expectedV);
+            if (voicedDist > maxPauseSnapSlack) continue;
+            // Combine proximity to expected syllable position & compensated ASR chunk onset
+            const deltaSec = Math.abs(gap.startSec - compensatedStartSec);
+            const score = voicedDist / Math.max(1, maxPauseSnapSlack) + Math.min(0.4, deltaSec * 0.25);
+            if (score < bestScore) {
+              bestScore = score;
               snappedGapIdx = p;
             }
           }
         }
-      }
 
-      if (snappedGapIdx !== -1) {
-        const gap = pauses[snappedGapIdx];
-        if (gap.voicedBefore > lastVoicedPos + 1 && gap.voicedBefore < totalVoiced - 1) {
+        if (snappedGapIdx !== -1) {
+          const gap = pauses[snappedGapIdx];
           usedPauseIndices.add(snappedGapIdx);
           baseAnchors.push({
             wordIdx: b.wordIdx,
@@ -433,19 +563,28 @@ export function computeWordTimingsFromAudio(
             fromTranscript: true,
           });
           lastVoicedPos = gap.voicedBefore;
-        }
-      } else {
-        const vPos = secToVoiced(b.startSec);
-        if (vPos > lastVoicedPos + 1 && vPos < totalVoiced - 1) {
-          const exactSec = voicedToSec(vPos);
-          baseAnchors.push({
-            wordIdx: b.wordIdx,
-            voicedPos: vPos,
-            endSec: exactSec,
-            nextStartSec: exactSec,
-            fromTranscript: true,
-          });
-          lastVoicedPos = vPos;
+        } else if (rawBoundaries.length >= 2) {
+          // Do not insert an unpaused ASR anchor right next to a punctuation break that Stage 2 should snap cleanly
+          const nearPunctuationBreak =
+            (b.wordIdx > 1 && getTrailingPauseStrength(words[b.wordIdx - 2]) > 0) ||
+            (b.wordIdx < words.length && getTrailingPauseStrength(words[b.wordIdx]) > 0);
+          const rawV = secToVoiced(compensatedStartSec);
+          if (
+            !nearPunctuationBreak &&
+            Math.abs(rawV - expectedV) <= maxTempoSlack &&
+            rawV > lastVoicedPos + 1.5 &&
+            rawV < totalVoiced - 1.5
+          ) {
+            const exactSec = voicedToSec(rawV);
+            baseAnchors.push({
+              wordIdx: b.wordIdx,
+              voicedPos: rawV,
+              endSec: exactSec,
+              nextStartSec: exactSec,
+              fromTranscript: true,
+            });
+            lastVoicedPos = rawV;
+          }
         }
       }
     }

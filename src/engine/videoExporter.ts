@@ -6,6 +6,7 @@ import type {
   SceneItem,
   SubtitleSettings,
 } from '../types/video';
+import { quantizeScenesForFps } from './ffmpegExporter';
 import { scheduleTransitionSfx } from './musicComposer';
 import { buildTimedSubtitleCues } from './subtitleRenderer';
 import { computeFallbackWordTimings } from './subtitleSync';
@@ -38,12 +39,13 @@ function formatSrtTime(sec: number): string {
  * Generates a perfectly synchronized .srt subtitle file matching the exact audio-locked word timings.
  */
 export function buildSrtSubtitles(scenes: SceneItem[], subtitles: SubtitleSettings): string {
+  const syncedScenes = quantizeScenesForFps(scenes, 24);
   const lines: string[] = [];
   let cueIndex = 1;
   let elapsed = 0;
   const offsetSec = (subtitles.syncOffsetMs ?? 0) / 1000;
 
-  for (const scene of scenes) {
+  for (const scene of syncedScenes) {
     const dur = Math.max(0.5, scene.duration);
     const text = (scene.subtitleText || scene.narration || '').trim();
     if (text) {
@@ -118,8 +120,9 @@ export async function exportProjectToVideo(params: {
     throw new Error('No scenes to export.');
   }
 
+  const syncedScenes = quantizeScenesForFps(scenes, 24);
   const { width, height } = getCanvasDimensions(aspectRatio, resolution);
-  const totalDuration = scenes.reduce((sum, s) => sum + Math.max(0.5, s.duration), 0);
+  const totalDuration = syncedScenes.reduce((sum, s) => sum + Math.max(0.5, s.duration), 0);
 
   const canvas = document.createElement('canvas');
   canvas.width = width;
@@ -174,8 +177,8 @@ export async function exportProjectToVideo(params: {
   }
 
   let cursor = 0;
-  for (let i = 0; i < scenes.length; i++) {
-    const scene = scenes[i];
+  for (let i = 0; i < syncedScenes.length; i++) {
+    const scene = syncedScenes[i];
     const dur = Math.max(0.5, scene.duration);
     const when = startCtxTime + cursor;
     if (i > 0 && audioSettings.sfxEnabled !== false) {
@@ -217,9 +220,15 @@ export async function exportProjectToVideo(params: {
     cursor += dur;
   }
 
-  // Adaptive HD bitrate so 10-20+ minute exports remain crisp while staying browser memory-safe
+  // Adaptive HD bitrate so 10-30 minute exports remain crisp while staying browser memory-safe
   const videoBitsPerSecond =
-    totalDuration > 600 ? 3_000_000 : totalDuration > 180 ? 4_200_000 : 5_500_000;
+    totalDuration > 1200
+      ? 2_400_000
+      : totalDuration > 600
+        ? 3_000_000
+        : totalDuration > 180
+          ? 4_200_000
+          : 5_500_000;
 
   // Combine video stream from canvas with mixed studio audio stream
   const videoStream = canvas.captureStream(30);
@@ -302,7 +311,7 @@ export async function exportProjectToVideo(params: {
       ctx,
       width,
       height,
-      scenes,
+      syncedScenes,
       0,
       subtitles,
       imageCache,
@@ -320,7 +329,7 @@ export async function exportProjectToVideo(params: {
         ctx,
         width,
         height,
-        scenes,
+        syncedScenes,
         Math.min(totalDuration, elapsed),
         subtitles,
         imageCache,

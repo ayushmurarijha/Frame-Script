@@ -158,6 +158,12 @@ function getFilmGrainTile(): HTMLCanvasElement | null {
   return c;
 }
 
+function getResScale(ctx: CanvasRenderingContext2D, w: number, h: number): number {
+  const cw = ctx.canvas?.width || w;
+  const ch = ctx.canvas?.height || h;
+  return Math.max(0.5, Math.min(cw, ch) / 720);
+}
+
 function drawRoundedRectPath(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -188,6 +194,7 @@ export function drawCinematicFallbackStage(
   timeSec: number,
 ) {
   const { x, y, w, h } = rect;
+  const resScale = getResScale(ctx, w, h);
   const grade = getCinematicGrade(mood);
 
   ctx.save();
@@ -225,7 +232,7 @@ export function drawCinematicFallbackStage(
 
   // Subtle geometric documentary grid lines at lower horizon
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.045)';
-  ctx.lineWidth = 1;
+  ctx.lineWidth = Math.max(1, resScale);
   const horizonY = y + h * 0.68;
   for (let r = 0; r < 5; r++) {
     const ry = horizonY + r * r * (h * 0.015);
@@ -256,15 +263,15 @@ export function drawCinematicFallbackStage(
   const cleanLabel = subjectLabel.trim();
   if (cleanLabel) {
     const minDim = Math.min(w, h);
-    const fontSize = Math.round(Math.max(22, Math.min(48, minDim * 0.072)));
+    const fontSize = Math.round(Math.max(22 * resScale, Math.min(48 * resScale, minDim * 0.072)));
     ctx.font = `700 ${fontSize}px "Bricolage Grotesque", "Plus Jakarta Sans", sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
 
     // Subtle horizontal editorial accent rule above subject
-    const ruleW = Math.min(w * 0.22, 96);
+    const ruleW = Math.min(w * 0.22, 96 * resScale);
     ctx.fillStyle = grade.accent;
-    ctx.fillRect(x + w / 2 - ruleW / 2, y + h * 0.39, ruleW, 3);
+    ctx.fillRect(x + w / 2 - ruleW / 2, y + h * 0.39, ruleW, Math.max(2, Math.round(3 * resScale)));
 
     // Wrap up to 2 lines cleanly
     const words = cleanLabel.split(/\s+/);
@@ -283,7 +290,7 @@ export function drawCinematicFallbackStage(
     const showLines = lines.slice(0, 2);
 
     ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
-    ctx.shadowBlur = 22;
+    ctx.shadowBlur = 22 * resScale;
     ctx.fillStyle = '#F8FAFC';
     const lh = fontSize * 1.18;
     const startY = y + h * 0.47 - ((showLines.length - 1) * lh) / 2;
@@ -312,6 +319,7 @@ export function drawCinematicPostProcess(
   options?: { isLightScene?: boolean; intensity?: number },
 ) {
   const { x, y, w, h } = rect;
+  const resScale = getResScale(ctx, w, h);
   const grade = getCinematicGrade(mood);
   const intensity = options?.intensity ?? 1;
   const isLight = options?.isLightScene ?? false;
@@ -346,7 +354,8 @@ export function drawCinematicPostProcess(
   }
 
   // 3. Atmospheric depth-of-field particles (bokeh / dust / embers / sparks)
-  const particleCount = Math.round((w > 640 ? 18 : 11) * intensity);
+  const refW = w / resScale;
+  const particleCount = Math.round((refW > 640 ? 18 : 11) * intensity);
   if (particleCount > 0 && !isLight) {
     ctx.save();
     ctx.fillStyle = grade.particleColor;
@@ -358,23 +367,23 @@ export function drawCinematicPostProcess(
       let px: number;
       let py: number;
       if (grade.particleStyle === 'ember' || grade.particleStyle === 'spark') {
-        px = x + ((seed1 * w + Math.sin(timeSec * (0.9 + depth) + i) * 24) % w + w) % w;
-        py = y + ((seed2 * h - timeSec * (26 + depth * 32)) % h + h) % h;
+        px = x + ((seed1 * w + Math.sin(timeSec * (0.9 + depth) + i) * 24 * resScale) % w + w) % w;
+        py = y + ((seed2 * h - timeSec * (26 + depth * 32) * resScale) % h + h) % h;
       } else {
-        px = x + ((seed1 * w + timeSec * (8 + depth * 12)) % w + w) % w;
-        py = y + ((seed2 * h + Math.sin(timeSec * 0.7 + i * 1.4) * 18) % h + h) % h;
+        px = x + ((seed1 * w + timeSec * (8 + depth * 12) * resScale) % w + w) % w;
+        py = y + ((seed2 * h + Math.sin(timeSec * 0.7 + i * 1.4) * 18 * resScale) % h + h) % h;
       }
 
       const twinkle = 0.35 + 0.65 * Math.abs(Math.sin(timeSec * (1.2 + seed1 * 1.5) + i));
       const baseR =
         grade.particleStyle === 'bokeh'
-          ? (3.2 + depth * 6.5) * (Math.min(w, h) / 720)
-          : (1.2 + depth * 2.1) * (Math.min(w, h) / 720);
+          ? (3.2 + depth * 6.5) * resScale
+          : (1.2 + depth * 2.1) * resScale;
 
       ctx.globalAlpha =
         (grade.particleStyle === 'bokeh' ? 0.18 : 0.42) * twinkle * intensity;
       ctx.beginPath();
-      ctx.arc(px, py, Math.max(1, baseR), 0, Math.PI * 2);
+      ctx.arc(px, py, Math.max(1 * resScale, baseR), 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.restore();
@@ -406,14 +415,16 @@ export function drawCinematicPostProcess(
   const grain = getFilmGrainTile();
   if (grain && intensity > 0.25) {
     const phase = Math.floor(timeSec * 12);
-    const ox = -((phase * 53) % 128);
-    const oy = -((phase * 97) % 128);
+    const tileW = grain.width * resScale;
+    const tileH = grain.height * resScale;
+    const ox = -((phase * 53) % 128) * resScale;
+    const oy = -((phase * 97) % 128) * resScale;
     ctx.save();
     ctx.globalAlpha = grade.grainOpacity * (isLight ? 0.55 : 1) * intensity;
     ctx.globalCompositeOperation = isLight ? 'multiply' : 'overlay';
-    for (let gx = x + ox; gx < x + w; gx += grain.width) {
-      for (let gy = y + oy; gy < y + h; gy += grain.height) {
-        ctx.drawImage(grain, gx, gy);
+    for (let gx = x + ox; gx < x + w; gx += tileW) {
+      for (let gy = y + oy; gy < y + h; gy += tileH) {
+        ctx.drawImage(grain, gx, gy, tileW, tileH);
       }
     }
     ctx.restore();
@@ -437,16 +448,19 @@ export function drawEditorialNameplate(
   if (!clean) return;
 
   const { x, y, w, h } = rect;
+  const resScale = getResScale(ctx, w, h);
   const grade = getCinematicGrade(mood);
 
-  // Smooth 0.38s slide-in + fade entrance
-  const enterT = Math.max(0, Math.min(1, localTime / 0.38));
+  // Crisp 0.26s slide-in + fade entrance locked to scene onset
+  const enterT = Math.max(0, Math.min(1, localTime / 0.26));
   const ease = 1 - Math.pow(1 - enterT, 3);
-  const slideOffset = (1 - ease) * -18;
+  const slideOffset = (1 - ease) * -16 * resScale;
 
   ctx.save();
   ctx.globalAlpha = ease;
-  const fontSize = Math.round(Math.max(12, Math.min(20, Math.min(w, h) * 0.026)));
+  const fontSize = Math.round(
+    Math.max(12 * resScale, Math.min(20 * resScale, Math.min(w, h) * 0.026)),
+  );
   ctx.font = `600 ${fontSize}px "Plus Jakarta Sans", sans-serif`;
 
   // Truncate cleanly if caption is unusually long for split panels
@@ -460,28 +474,33 @@ export function drawEditorialNameplate(
   const padX = fontSize * 0.8;
   const padY = fontSize * 0.48;
   const boxH = fontSize + padY * 2;
-  const boxW = textW + padX * 2 + 6;
+  const boxW = textW + padX * 2 + 6 * resScale;
   const bx = x + Math.round(w * 0.036) + slideOffset;
   const by = y + Math.round(h * 0.048);
 
   ctx.fillStyle = isLight ? 'rgba(20, 23, 29, 0.84)' : 'rgba(9, 12, 17, 0.72)';
-  drawRoundedRectPath(ctx, bx, by, boxW, boxH, 5);
+  drawRoundedRectPath(ctx, bx, by, boxW, boxH, 5 * resScale);
   ctx.fill();
 
   // Subtle top-to-bottom 1px crisp glass border
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
-  ctx.lineWidth = 1;
-  drawRoundedRectPath(ctx, bx, by, boxW, boxH, 5);
+  ctx.lineWidth = Math.max(1, resScale);
+  drawRoundedRectPath(ctx, bx, by, boxW, boxH, 5 * resScale);
   ctx.stroke();
 
   // Thin editorial accent key bar inside documentary broadcast lower-third style
   ctx.fillStyle = grade.accent;
-  ctx.fillRect(bx + 1, by + 5, 3, boxH - 10);
+  ctx.fillRect(
+    bx + 1 * resScale,
+    by + 5 * resScale,
+    3 * resScale,
+    boxH - 10 * resScale,
+  );
 
   ctx.fillStyle = '#F8FAFC';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  ctx.fillText(display, bx + padX + 4, by + boxH / 2);
+  ctx.fillText(display, bx + padX + 4 * resScale, by + boxH / 2);
 
   ctx.restore();
 }
@@ -497,18 +516,20 @@ export function drawCinematicCallout(
   localTime: number,
   mood: CinematicMood,
   isLight = false,
+  triggerTimeSec = 0.04,
 ) {
   const clean = (calloutStat || '').trim();
   if (!clean) return;
 
   const { x, y, w, h } = rect;
+  const resScale = getResScale(ctx, w, h);
   const grade = getCinematicGrade(mood);
 
-  // Staggered 0.16s entrance after cut so it lands cinematically with the voice hook
-  const enterT = Math.max(0, Math.min(1, (localTime - 0.14) / 0.42));
+  // Triggered right when the stat/year/keyword is spoken (with crisp 0.24s entrance)
+  const enterT = Math.max(0, Math.min(1, (localTime - Math.max(0, triggerTimeSec)) / 0.24));
   if (enterT <= 0.01) return;
   const ease = 1 - Math.pow(1 - enterT, 3);
-  const slideX = (1 - ease) * 24;
+  const slideX = (1 - ease) * 20 * resScale;
 
   // Split "1996 · JAMNAGAR" or "36 MONTHS" into primary value + optional kicker
   const parts = clean.split(/\s*[·|—-]\s*/).filter(Boolean);
@@ -519,8 +540,10 @@ export function drawCinematicCallout(
   ctx.globalAlpha = ease;
 
   const minDim = Math.min(w, h);
-  const mainSize = Math.round(Math.max(18, Math.min(34, minDim * 0.044)));
-  const subSize = Math.round(Math.max(11, mainSize * 0.42));
+  const mainSize = Math.round(
+    Math.max(18 * resScale, Math.min(34 * resScale, minDim * 0.044)),
+  );
+  const subSize = Math.round(Math.max(11 * resScale, mainSize * 0.42));
 
   ctx.font = `700 ${mainSize}px "Bricolage Grotesque", "Plus Jakarta Sans", sans-serif`;
   const mainW = ctx.measureText(primary).width;
@@ -539,18 +562,18 @@ export function drawCinematicCallout(
 
   // Dark translucent cinema glass plate
   ctx.fillStyle = isLight ? 'rgba(18, 21, 26, 0.88)' : 'rgba(9, 12, 17, 0.74)';
-  drawRoundedRectPath(ctx, bx, by, boxW, boxH, 7);
+  drawRoundedRectPath(ctx, bx, by, boxW, boxH, 7 * resScale);
   ctx.fill();
 
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
-  ctx.lineWidth = 1;
-  drawRoundedRectPath(ctx, bx, by, boxW, boxH, 7);
+  ctx.lineWidth = Math.max(1, resScale);
+  drawRoundedRectPath(ctx, bx, by, boxW, boxH, 7 * resScale);
   ctx.stroke();
 
   // Animated top accent underline reveal
   const accentW = (boxW - padX * 2) * ease;
   ctx.fillStyle = grade.accent;
-  ctx.fillRect(bx + padX, by + 2, accentW, 2.5);
+  ctx.fillRect(bx + padX, by + 2 * resScale, accentW, 2.5 * resScale);
 
   ctx.textAlign = 'right';
   ctx.textBaseline = 'top';

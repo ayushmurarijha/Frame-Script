@@ -26,7 +26,7 @@ import type {
   VisualStylePresetId,
 } from '../types/video';
 import { parseJsonResponse } from '../utils/apiClient';
-import { estimateScriptMetrics } from '../utils/scriptParser';
+import { MAX_RECOMMENDED_VIDEO_MINUTES, estimateScriptMetrics } from '../utils/scriptParser';
 
 interface ScriptPanelProps {
   title: string;
@@ -89,50 +89,130 @@ export function ScriptPanel({
   const [writerOpen, setWriterOpen] = useState(false);
   const [writerTopic, setWriterTopic] = useState('');
   const [writerTone, setWriterTone] = useState('Documentary');
-  const [writerDuration, setWriterDuration] = useState<'30s' | '60s' | '2min' | '5min+'>('60s');
+  const [writerDuration, setWriterDuration] = useState<
+    '30s' | '60s' | '2min' | '5min' | '10min' | '20min' | '30min'
+  >('60s');
   const [writerLanguage, setWriterLanguage] = useState('English');
   const [writerFormat, setWriterFormat] = useState<'narration' | 'screenplay'>('narration');
   const [isWritingScript, setIsWritingScript] = useState(false);
+  const [writerProgressText, setWriterProgressText] = useState('');
   const [writerError, setWriterError] = useState<string | null>(null);
   const [lastHookPreview, setLastHookPreview] = useState<string | null>(null);
   const [showCues, setShowCues] = useState(false);
 
   const metrics = useMemo(() => estimateScriptMetrics(script, aspectRatio), [script, aspectRatio]);
   const hasKnownPersona = VOICE_PERSONAS.some((p) => p.id === audio.voicePersonaId);
+  const estimatedMinutes = metrics.estimatedDurationSec / 60;
 
   const handleWriteScript = async () => {
-    if (writerTopic.trim().length < 3 || isWritingScript) return;
+    const cleanTopic = writerTopic.trim();
+    if (cleanTopic.length < 3 || isWritingScript) return;
     setIsWritingScript(true);
     setWriterError(null);
-    onLog?.('Script Writer', `Drafting ${writerDuration} ${writerTone} script for "${writerTopic.trim()}"...`);
+    setWriterProgressText('Drafting 3s Hook & Script...');
+    onLog?.('Script Writer', `Drafting ${writerDuration} ${writerTone} script for "${cleanTopic}"...`);
+
     try {
-      const resp = await fetch('/api/script-writer', {
+      const isLongForm =
+        writerDuration === '10min' || writerDuration === '20min' || writerDuration === '30min';
+
+      if (!isLongForm) {
+        const resp = await fetch('/api/script-writer', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            topic: cleanTopic,
+            tone: writerTone,
+            targetDuration: writerDuration,
+            language: writerLanguage,
+            format: writerFormat,
+          }),
+        });
+        const data = await parseJsonResponse<{
+          title?: string;
+          hookPreview?: string;
+          script?: string;
+          error?: string;
+        }>(resp);
+        if (!resp.ok || !data.script) {
+          throw new Error(data.error || 'Could not generate script from topic.');
+        }
+        if (data.title) onChangeTitle(data.title);
+        onChangeScript(data.script);
+        setLastHookPreview(data.hookPreview || null);
+        setWriterOpen(false);
+        onLog?.(
+          'Script Writer',
+          `Draft ready (${data.script.split(/\s+/).filter(Boolean).length} words) with 3-second hook.`,
+          'success',
+        );
+        return;
+      }
+
+      // Multi-act progressive drafting for 10min, 20min, and 30min scripts
+      setWriterProgressText(`Planning ${writerDuration} outline...`);
+      const outlineResp = await fetch('/api/script-writer', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          topic: writerTopic.trim(),
+          action: 'outline',
+          topic: cleanTopic,
           tone: writerTone,
           targetDuration: writerDuration,
           language: writerLanguage,
           format: writerFormat,
         }),
       });
-      const data = await parseJsonResponse<{
+      const outline = await parseJsonResponse<{
         title?: string;
         hookPreview?: string;
-        script?: string;
+        sections?: Array<{ title: string; summary: string; wordTarget: number }>;
         error?: string;
-      }>(resp);
-      if (!resp.ok || !data.script) {
-        throw new Error(data.error || 'Could not generate script from topic.');
+      }>(outlineResp);
+      if (!outlineResp.ok || !outline.sections?.length) {
+        throw new Error(outline.error || 'Could not plan long-form script outline.');
       }
-      if (data.title) onChangeTitle(data.title);
-      onChangeScript(data.script);
-      setLastHookPreview(data.hookPreview || null);
+
+      if (outline.title) onChangeTitle(outline.title);
+      if (outline.hookPreview) setLastHookPreview(outline.hookPreview);
+
+      const draftedSections: string[] = [];
+      for (let i = 0; i < outline.sections.length; i++) {
+        const sec = outline.sections[i];
+        setWriterProgressText(`Drafting act ${i + 1} of ${outline.sections.length} (${writerDuration})...`);
+        const prevText = draftedSections[draftedSections.length - 1] || '';
+
+        const secResp = await fetch('/api/script-writer', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'section',
+            topic: cleanTopic,
+            tone: writerTone,
+            targetDuration: writerDuration,
+            language: writerLanguage,
+            format: writerFormat,
+            sectionTitle: sec.title,
+            sectionSummary: sec.summary,
+            sectionIndex: i,
+            totalSections: outline.sections.length,
+            previousEnding: prevText.slice(-260),
+            sectionWordTarget: sec.wordTarget,
+          }),
+        });
+        const secData = await parseJsonResponse<{ script?: string; error?: string }>(secResp);
+        if (!secResp.ok || !secData.script) {
+          throw new Error(secData.error || `Could not draft section ${i + 1}.`);
+        }
+        draftedSections.push(secData.script.trim());
+        onChangeScript(draftedSections.join('\n\n'));
+      }
+
+      const fullScript = draftedSections.join('\n\n');
       setWriterOpen(false);
       onLog?.(
         'Script Writer',
-        `Draft ready (${data.script.split(/\s+/).filter(Boolean).length} words) with 3-second hook.`,
+        `${writerDuration} script ready (${fullScript.split(/\s+/).filter(Boolean).length.toLocaleString()} words across ${outline.sections.length} acts).`,
         'success',
       );
     } catch (err) {
@@ -141,6 +221,7 @@ export function ScriptPanel({
       onLog?.('Script Writer', msg, 'error');
     } finally {
       setIsWritingScript(false);
+      setWriterProgressText('');
     }
   };
 
@@ -209,14 +290,26 @@ export function ScriptPanel({
                 aria-label="Target video length"
                 value={writerDuration}
                 onChange={(e) =>
-                  setWriterDuration(e.target.value as '30s' | '60s' | '2min' | '5min+')
+                  setWriterDuration(
+                    e.target.value as
+                      | '30s'
+                      | '60s'
+                      | '2min'
+                      | '5min'
+                      | '10min'
+                      | '20min'
+                      | '30min',
+                  )
                 }
                 className="px-2 py-1.5 text-xs bg-[#0B0D10] border border-white/[0.1] rounded text-[#F1F3F5] focus:outline-none focus:border-[#E85D2A]"
               >
                 <option value="30s">30s Short</option>
                 <option value="60s">60s Reel / Intro</option>
                 <option value="2min">2 min Deep Dive</option>
-                <option value="5min+">5+ min Full Video</option>
+                <option value="5min">5 min Feature</option>
+                <option value="10min">10 min Documentary</option>
+                <option value="20min">20 min Long-Form</option>
+                <option value="30min">30 min Full Documentary</option>
               </select>
             </div>
 
@@ -256,7 +349,7 @@ export function ScriptPanel({
               {isWritingScript ? (
                 <>
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  <span>Drafting 3s Hook &amp; Script...</span>
+                  <span>{writerProgressText || 'Drafting 3s Hook & Script...'}</span>
                 </>
               ) : (
                 <>
@@ -292,9 +385,15 @@ export function ScriptPanel({
           rows={8}
           value={script}
           onChange={(e) => onChangeScript(e.target.value)}
-          placeholder="Paste paragraphs or a formatted screenplay (EXT., INT., NARRATOR (V.O.), [SFX]) — stage directions are stripped from audio automatically while guiding scene visuals."
+          placeholder="Paste paragraphs or a formatted screenplay (EXT., INT., NARRATOR (V.O.), [SFX]) — supports short reels up to 30-minute documentaries (~4,600 words)."
           className="w-full px-3.5 py-3 text-sm leading-relaxed bg-[#0E1013] border border-white/[0.1] rounded-md text-[#F1F3F5] placeholder:text-[#6B7280] focus:outline-none focus:border-[#E85D2A] transition-colors resize-y"
         />
+
+        {estimatedMinutes > MAX_RECOMMENDED_VIDEO_MINUTES && (
+          <div className="mt-1.5 text-[11px] text-amber-300/90">
+            Estimated runtime exceeds {MAX_RECOMMENDED_VIDEO_MINUTES} min — large exports process in chapters and take longer to render.
+          </div>
+        )}
 
         {/* Live Screenplay Cue Telemetry */}
         {metrics.strippedCueCount > 0 && (
@@ -597,7 +696,7 @@ export function ScriptPanel({
         </div>
         <p className="mt-2 text-[11px] text-[#6B7280] flex items-center justify-center gap-1.5">
           <PlaySquare className="w-3.5 h-3.5 shrink-0" />
-          <span>Supports short reels &amp; long 15+ min scripts with automatic chapter splitting</span>
+          <span>Supports short reels &amp; long-form videos up to 30 min with automatic chapter splitting</span>
         </p>
       </div>
     </div>

@@ -19,7 +19,7 @@ import {
   VOICE_PERSONAS,
 } from './data/sampleScripts';
 import { StudioAudioController } from './engine/audioPlaybackController';
-import { exportProjectWithFfmpeg } from './engine/ffmpegExporter';
+import { exportProjectWithFfmpeg, quantizeScenesForFps } from './engine/ffmpegExporter';
 import {
   composeBackgroundMusic,
   decodeBase64Audio,
@@ -180,6 +180,16 @@ export default function App() {
   const musicBufferRef = useRef<AudioBuffer | null>(null);
   const customMusicBufferRef = useRef<AudioBuffer | null>(null);
   const audioControllerRef = useRef<StudioAudioController | null>(null);
+  const currentTimeRef = useRef<number>(0);
+  currentTimeRef.current = currentTime;
+
+  const getLivePlaybackTime = useCallback(() => {
+    const ctrl = audioControllerRef.current;
+    if (ctrl && ctrl.isPlaying()) {
+      return ctrl.getCurrentTime();
+    }
+    return currentTimeRef.current;
+  }, []);
 
   // Save preferences locally
   useEffect(() => {
@@ -248,45 +258,29 @@ export default function App() {
     };
   }, []);
 
-  // Total duration
+  // Total duration (quantized to 24fps frames so preview, playback, SRT & exported MP4 share identical timing)
+  const syncedScenes = useMemo(() => quantizeScenesForFps(scenes, 24), [scenes]);
   const totalDuration = useMemo(
-    () => scenes.reduce((sum, s) => sum + Math.max(0.5, s.duration), 0),
-    [scenes],
+    () => syncedScenes.reduce((sum, s) => sum + Math.max(0.5, s.duration), 0),
+    [syncedScenes],
   );
 
-  // Preload all scene photos with crossOrigin="anonymous" and automatic candidate fallback on load error
+  // Preload all scene photos with crossOrigin="anonymous" (never mutate user-selected photos on transient errors)
   const loadingImageUrlsRef = useRef<Set<string>>(new Set());
-  const failedImageUrlsRef = useRef<Set<string>>(new Set());
+  const failedImageUrlsRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
-    const preloadUrl = (url: string, sceneId: string, isPrimary: boolean) => {
+    const preloadUrl = (url: string, attempt = 0) => {
       if (!url) return;
       if (imageCacheRef.current.has(url) || loadingImageUrlsRef.current.has(url)) return;
-
-      if (failedImageUrlsRef.current.has(url)) {
-        if (isPrimary) {
-          const scene = scenes.find((s) => s.id === sceneId);
-          const nextWorking = scene?.photoCandidates.find(
-            (c) => c.proxyUrl !== url && !failedImageUrlsRef.current.has(c.proxyUrl),
-          );
-          if (nextWorking) {
-            setScenes((prev) =>
-              prev.map((s) =>
-                s.id === sceneId && s.selectedPhotoUrl === url
-                  ? { ...s, selectedPhotoUrl: nextWorking.proxyUrl }
-                  : s,
-              ),
-            );
-          }
-        }
-        return;
-      }
+      if ((failedImageUrlsRef.current.get(url) ?? 0) >= 2) return;
 
       loadingImageUrlsRef.current.add(url);
       const img = new Image();
       img.crossOrigin = 'anonymous';
       img.onload = () => {
         loadingImageUrlsRef.current.delete(url);
+        failedImageUrlsRef.current.delete(url);
         if (img.naturalWidth > 0 && img.naturalHeight > 0) {
           imageCacheRef.current.set(url, img);
           setRenderTick((n) => n + 1);
@@ -294,18 +288,15 @@ export default function App() {
       };
       img.onerror = () => {
         loadingImageUrlsRef.current.delete(url);
-        failedImageUrlsRef.current.add(url);
-        if (isPrimary) {
-          // Automatically switch scene to the next working candidate photo if available
-          setScenes((prev) =>
-            prev.map((s) => {
-              if (s.selectedPhotoUrl !== url) return s;
-              const fallback = s.photoCandidates.find(
-                (c) => c.proxyUrl !== url && !failedImageUrlsRef.current.has(c.proxyUrl),
-              );
-              return fallback ? { ...s, selectedPhotoUrl: fallback.proxyUrl } : s;
-            }),
-          );
+        const failures = (failedImageUrlsRef.current.get(url) ?? 0) + 1;
+        failedImageUrlsRef.current.set(url, failures);
+        const isLocalOrData = url.startsWith('data:') || url.startsWith('/src/');
+        if (attempt < 1 && !isLocalOrData) {
+          window.setTimeout(() => {
+            if (!imageCacheRef.current.has(url)) {
+              preloadUrl(url, attempt + 1);
+            }
+          }, 900);
         }
       };
       img.src = url;
@@ -313,13 +304,13 @@ export default function App() {
 
     scenes.forEach((scene) => {
       if (scene.selectedPhotoUrl) {
-        preloadUrl(scene.selectedPhotoUrl, scene.id, true);
+        preloadUrl(scene.selectedPhotoUrl);
       }
       // For Moving Visual Storytelling (multi-photo drift / collages), preload up to 3 candidate shots
       if (scene.visualType === 'motion-story' && scene.photoCandidates.length > 1) {
         scene.photoCandidates.slice(0, 3).forEach((cand) => {
           if (cand.proxyUrl && cand.proxyUrl !== scene.selectedPhotoUrl) {
-            preloadUrl(cand.proxyUrl, scene.id, false);
+            preloadUrl(cand.proxyUrl);
           }
         });
       }
@@ -360,30 +351,30 @@ export default function App() {
     };
   }, [audio.musicMood, audio.customMusicName]);
 
-  // Helper: find scene start time
+  // Helper: find scene start time (matches exported 24fps timeline)
   const getSceneStartTime = useCallback(
     (sceneId: string) => {
       let elapsed = 0;
-      for (const s of scenes) {
+      for (const s of syncedScenes) {
         if (s.id === sceneId) return elapsed;
         elapsed += Math.max(0.5, s.duration);
       }
       return 0;
     },
-    [scenes],
+    [syncedScenes],
   );
 
   // Active scene at current playhead
   const activePlayheadSceneId = useMemo(() => {
-    if (scenes.length === 0) return null;
+    if (syncedScenes.length === 0) return null;
     let elapsed = 0;
-    for (const s of scenes) {
+    for (const s of syncedScenes) {
       const dur = Math.max(0.5, s.duration);
       if (currentTime < elapsed + dur) return s.id;
       elapsed += dur;
     }
-    return scenes[scenes.length - 1].id;
-  }, [scenes, currentTime]);
+    return syncedScenes[syncedScenes.length - 1].id;
+  }, [syncedScenes, currentTime]);
 
   const stopPlayback = useCallback(() => {
     audioControllerRef.current?.stop();
@@ -420,7 +411,7 @@ export default function App() {
 
       await audioControllerRef.current?.playFrom(
         safeStart,
-        scenes,
+        syncedScenes,
         voiceBuffersRef.current,
         musicBufferRef.current,
         audio,
@@ -428,14 +419,15 @@ export default function App() {
       );
       setIsPlaying(true);
     },
-    [scenes, totalDuration, audio, muted, stopMusicPreview],
+    [scenes.length, syncedScenes, totalDuration, audio, muted, stopMusicPreview],
   );
 
-  // Animation loop when playing
+  // UI playhead sync loop when playing (~15Hz React state updates so canvas paints at full 60fps without UI lag)
   useEffect(() => {
     if (!isPlaying) return;
     let rafId = 0;
-    const step = () => {
+    let lastUiUpdateMs = 0;
+    const step = (nowMs: number) => {
       const ctrl = audioControllerRef.current;
       if (!ctrl || !ctrl.isPlaying()) return;
       const t = ctrl.getCurrentTime();
@@ -445,7 +437,10 @@ export default function App() {
         setIsPlaying(false);
         return;
       }
-      setCurrentTime(t);
+      if (nowMs - lastUiUpdateMs >= 65) {
+        lastUiUpdateMs = nowMs;
+        setCurrentTime(t);
+      }
       rafId = requestAnimationFrame(step);
     };
     rafId = requestAnimationFrame(step);
@@ -510,7 +505,7 @@ export default function App() {
         const decoded = await decodeBase64Audio(ctx, data.audioBase64);
         voiceBuffersRef.current.set(sceneId, decoded);
 
-        const exactDuration = Number(Math.max(1.0, decoded.duration).toFixed(2));
+        const exactDuration = Number(Math.max(1.0, decoded.duration).toFixed(3));
         setScenes((prev) =>
           prev.map((s) =>
             s.id === sceneId
@@ -575,7 +570,7 @@ export default function App() {
         return targetScenes.reduce((sum, s) => sum + s.duration, 0);
       }
 
-      const WAVE_SIZE = 6;
+      const WAVE_SIZE = validScenes.length > 36 ? 8 : 6;
       const ctx = audioControllerRef.current?.ensureContext() ?? new AudioContext();
       const updatedDurations = new Map<string, number>();
       let completedCount = 0;
@@ -670,7 +665,7 @@ export default function App() {
               if (!sc || !clip.audioBase64) continue;
               const decoded = await decodeBase64Audio(ctx, clip.audioBase64);
               voiceBuffersRef.current.set(sc.id, decoded);
-              const exactDur = Number(Math.max(1.0, decoded.duration).toFixed(2));
+              const exactDur = Number(Math.max(1.0, decoded.duration).toFixed(3));
               waveDurationMap.set(sc.id, exactDur);
               updatedDurations.set(sc.id, exactDur);
               waveTranscriptMap.set(sc.id, clip.transcriptChunks);
@@ -720,7 +715,7 @@ export default function App() {
                 if (rawBuf) {
                   const buf = trimAudioBufferSilence(ctx, rawBuf);
                   voiceBuffersRef.current.set(sc.id, buf);
-                  const exactDur = Number(Math.max(1.0, buf.duration).toFixed(2));
+                  const exactDur = Number(Math.max(1.0, buf.duration).toFixed(3));
                   waveDurationMap.set(sc.id, exactDur);
                   updatedDurations.set(sc.id, exactDur);
                   waveTimingMap.set(
@@ -836,6 +831,7 @@ export default function App() {
 
     try {
       const allNewScenes: SceneItem[] = [];
+      const usedPhotoUrls = new Set<string>();
       let resolvedTitle = '';
       let resolvedSuggestedVoiceStyle = '';
       let resolvedSuggestedMusicMood = '';
@@ -852,6 +848,11 @@ export default function App() {
           await new Promise((r) => setTimeout(r, 450));
         }
 
+        // Distribute screenplay stage cues proportionally to each chapter so 30-min scripts stay aligned
+        const cuesPerChapter = Math.max(12, Math.ceil(parsed.visualCues.length / Math.max(1, chapters.length)));
+        const cueStart = chIdx * cuesPerChapter;
+        const chapterCues = parsed.visualCues.slice(cueStart, cueStart + cuesPerChapter);
+
         const requestChapter = async (): Promise<StoryboardApiResponse & { error?: string }> => {
           const resp = await fetch('/api/storyboard', {
             method: 'POST',
@@ -862,7 +863,8 @@ export default function App() {
               visualMix,
               visualStylePreset,
               customStylePrompt,
-              parsedCues: parsed.visualCues,
+              parsedCues: chapterCues.length > 0 ? chapterCues : parsed.visualCues.slice(0, 24),
+              excludePhotoUrls: Array.from(usedPhotoUrls),
               aspectRatio,
               chapterIndex: chIdx,
               totalChapters: chapters.length,
@@ -941,6 +943,9 @@ export default function App() {
         }));
 
         if (chapterScenes.length > 0) {
+          chapterScenes.forEach((sc) => {
+            if (sc.selectedPhotoUrl) usedPhotoUrls.add(sc.selectedPhotoUrl);
+          });
           allNewScenes.push(...chapterScenes);
           setScenes([...allNewScenes]);
           if (allNewScenes.length === chapterScenes.length) {
@@ -1080,7 +1085,7 @@ export default function App() {
         if (rawBuf) {
           const buf = trimAudioBufferSilence(ctx, rawBuf);
           voiceBuffersRef.current.set(sc.id, buf);
-          durationMap.set(sc.id, Number(Math.max(1.0, buf.duration).toFixed(2)));
+          durationMap.set(sc.id, Number(Math.max(1.0, buf.duration).toFixed(3)));
           timingMap.set(
             sc.id,
             computeWordTimingsFromAudio(buf, sc.subtitleText || sc.narration),
@@ -1204,6 +1209,122 @@ export default function App() {
     exportAbortRef.current = controller;
 
     try {
+      const loadImageWithTimeout = async (
+        url: string,
+        timeoutMs = 12000,
+        maxAttempts = 2,
+      ): Promise<boolean> => {
+        if (!url) return false;
+        const existing = imageCacheRef.current.get(url);
+        if (existing && existing.complete && existing.naturalWidth > 0) {
+          return true;
+        }
+        const isLocalOrData = url.startsWith('data:') || url.startsWith('/src/');
+        const attempts = isLocalOrData ? 1 : maxAttempts;
+
+        for (let attempt = 0; attempt < attempts; attempt++) {
+          if (controller.signal.aborted) return false;
+          const ok = await new Promise<boolean>((resolve) => {
+            let finished = false;
+            const img = new Image();
+            img.crossOrigin = 'anonymous';
+
+            const cleanup = () => {
+              controller.signal.removeEventListener('abort', onAbort);
+              window.clearTimeout(timer);
+            };
+
+            const finish = (loaded: boolean) => {
+              if (finished) return;
+              finished = true;
+              cleanup();
+              resolve(loaded);
+            };
+
+            const onAbort = () => finish(false);
+            controller.signal.addEventListener('abort', onAbort, { once: true });
+
+            const timer = window.setTimeout(() => {
+              finish(false);
+            }, timeoutMs);
+
+            img.onload = () => {
+              const valid = img.naturalWidth > 0 && img.naturalHeight > 0;
+              if (valid) {
+                failedImageUrlsRef.current.delete(url);
+                imageCacheRef.current.set(url, img);
+              }
+              finish(valid);
+            };
+            img.onerror = () => {
+              finish(false);
+            };
+            img.src = url;
+          });
+          if (ok) return true;
+          if (attempt + 1 < attempts && !controller.signal.aborted) {
+            await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+          }
+        }
+        return false;
+      };
+
+      // Ensure editorial fonts are ready before frame 0 renders
+      if (typeof document !== 'undefined' && document.fonts?.ready) {
+        await Promise.race([
+          document.fonts.ready.then(() => undefined),
+          new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+        ]);
+      }
+
+      // Ensure narrator avatar + all scene images & motion-story assets load before frame 0
+      const pendingUrls = new Set<string>();
+      if (narrator.enabled) {
+        const avatarUrl = getNarratorAvatarImageUrl(narrator);
+        if (avatarUrl && !imageCacheRef.current.has(avatarUrl)) {
+          pendingUrls.add(avatarUrl);
+        }
+      }
+      for (const sc of syncedScenes) {
+        if (sc.selectedPhotoUrl && !imageCacheRef.current.has(sc.selectedPhotoUrl)) {
+          pendingUrls.add(sc.selectedPhotoUrl);
+        }
+        if (sc.visualType === 'motion-story') {
+          sc.photoCandidates.slice(0, 3).forEach((cand) => {
+            if (cand.proxyUrl && !imageCacheRef.current.has(cand.proxyUrl)) {
+              pendingUrls.add(cand.proxyUrl);
+            }
+          });
+        }
+      }
+
+      const urlList = Array.from(pendingUrls);
+      if (urlList.length > 0) {
+        const CONCURRENCY = 3;
+        let loadedCount = 0;
+        setExportLabel(`Preloading ${urlList.length} visual asset(s) before render...`);
+        for (let idx = 0; idx < urlList.length; idx += CONCURRENCY) {
+          if (controller.signal.aborted) {
+            throw new Error('Export cancelled.');
+          }
+          const batch = urlList.slice(idx, idx + CONCURRENCY);
+          await Promise.all(
+            batch.map(async (url) => {
+              await loadImageWithTimeout(url, 12000, 2);
+              loadedCount++;
+            }),
+          );
+          setExportLabel(`Preloading visual assets (${loadedCount}/${urlList.length})...`);
+        }
+      }
+
+      // Never replace the user's selected photos or mutate editor state during export.
+      const exportScenes = syncedScenes;
+
+      if (controller.signal.aborted) {
+        throw new Error('Export cancelled.');
+      }
+
       if (!musicBufferRef.current && audio.musicMood !== 'none' && !customMusicBufferRef.current) {
         musicBufferRef.current = await composeBackgroundMusic(
           audio.musicMood,
@@ -1214,7 +1335,7 @@ export default function App() {
       let result: ExportResult;
       try {
         result = await exportProjectWithFfmpeg({
-          scenes,
+          scenes: exportScenes,
           aspectRatio,
           resolution: exportResolution,
           subtitles,
@@ -1241,7 +1362,7 @@ export default function App() {
           'warn',
         );
         result = await exportProjectToVideo({
-          scenes,
+          scenes: exportScenes,
           aspectRatio,
           resolution: exportResolution,
           subtitles,
@@ -1694,12 +1815,13 @@ export default function App() {
         {/* Right Stage: Live Video Monitor + Horizontal Storyboard Timeline */}
         <main className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
           <VideoMonitor
-            scenes={scenes}
+            scenes={syncedScenes}
             aspectRatio={aspectRatio}
             exportResolution={exportResolution}
             subtitles={subtitles}
             narrator={narrator}
             currentTime={currentTime}
+            getPlaybackTime={getLivePlaybackTime}
             totalDuration={totalDuration}
             isPlaying={isPlaying}
             muted={muted}
@@ -1731,16 +1853,7 @@ export default function App() {
             onToggleMute={() => {
               const nextMuted = !muted;
               setMuted(nextMuted);
-              if (isPlaying) {
-                void audioControllerRef.current?.playFrom(
-                  currentTime,
-                  scenes,
-                  voiceBuffersRef.current,
-                  musicBufferRef.current,
-                  audio,
-                  nextMuted,
-                );
-              }
+              audioControllerRef.current?.setMuted(nextMuted);
             }}
             onCancelExport={() => exportAbortRef.current?.abort()}
             onDismissExportResult={() => {
@@ -1755,7 +1868,7 @@ export default function App() {
           />
 
           <TimelineStrip
-            scenes={scenes}
+            scenes={syncedScenes}
             selectedSceneId={selectedScene?.id ?? null}
             activePlayheadSceneId={activePlayheadSceneId}
             isPlaying={isPlaying}

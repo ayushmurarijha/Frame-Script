@@ -8,6 +8,7 @@ interface ActiveVoiceNode {
 
 export class StudioAudioController {
   private ctx: AudioContext | null = null;
+  private masterGain: GainNode | null = null;
   private musicSource: AudioBufferSourceNode | null = null;
   private musicGain: GainNode | null = null;
   private voiceNodes: ActiveVoiceNode[] = [];
@@ -46,6 +47,14 @@ export class StudioAudioController {
       }
       this.musicGain = null;
     }
+    if (this.masterGain) {
+      try {
+        this.masterGain.disconnect();
+      } catch {
+        // ignore
+      }
+      this.masterGain = null;
+    }
     for (const node of this.voiceNodes) {
       try {
         node.source.stop();
@@ -56,6 +65,11 @@ export class StudioAudioController {
       }
     }
     this.voiceNodes = [];
+  }
+
+  setMuted(muted: boolean) {
+    if (!this.ctx || !this.masterGain) return;
+    this.masterGain.gain.setTargetAtTime(muted ? 0 : 1, this.ctx.currentTime, 0.015);
   }
 
   async playFrom(
@@ -80,8 +94,13 @@ export class StudioAudioController {
     this.startTimelineOffset = clampedOffset;
     this.isPlayingState = true;
 
-    const effectiveVoiceVol = muted ? 0 : audioSettings.voiceVolume;
-    const effectiveMusicVol = muted ? 0 : audioSettings.musicVolume;
+    const masterGain = ctx.createGain();
+    masterGain.gain.setValueAtTime(muted ? 0 : 1, now);
+    masterGain.connect(ctx.destination);
+    this.masterGain = masterGain;
+
+    const effectiveVoiceVol = audioSettings.voiceVolume;
+    const effectiveMusicVol = audioSettings.musicVolume;
 
     // Schedule seamlessly looping background music with dynamic fade-in/out & voice ducking
     if (musicBuffer && effectiveMusicVol > 0.001) {
@@ -106,7 +125,7 @@ export class StudioAudioController {
       }
 
       mSource.connect(mGain);
-      mGain.connect(ctx.destination);
+      mGain.connect(masterGain);
 
       const musicOffset = clampedOffset % Math.max(0.5, musicBuffer.duration);
       mSource.start(now, musicOffset, remaining + 0.15);
@@ -128,13 +147,12 @@ export class StudioAudioController {
       if (
         idx > 0 &&
         audioSettings.sfxEnabled !== false &&
-        !muted &&
         sceneStart >= clampedOffset
       ) {
         const sfxTime = now + (sceneStart - clampedOffset);
         scheduleTransitionSfx(
           ctx,
-          ctx.destination,
+          masterGain,
           sfxTime,
           scene.transition || 'crossfade',
           audioSettings.sfxVolume ?? 0.45,
@@ -152,7 +170,7 @@ export class StudioAudioController {
       vGain.gain.setValueAtTime(effectiveVoiceVol, now);
 
       vSource.connect(vGain);
-      vGain.connect(ctx.destination);
+      vGain.connect(masterGain);
 
       vSource.onended = () => {
         try {
@@ -169,7 +187,7 @@ export class StudioAudioController {
         const when = now + (sceneStart - clampedOffset);
         vSource.start(when, 0, Math.min(buf.duration, dur));
 
-        if (this.musicGain && audioSettings.autoDucking && !muted && when < fadeOutStart) {
+        if (this.musicGain && audioSettings.autoDucking && when < fadeOutStart) {
           const duckVol = effectiveMusicVol * 0.42;
           this.musicGain.gain.setTargetAtTime(duckVol, when, 0.08);
           const recoverAt = Math.min(fadeOutStart - 0.05, when + Math.min(buf.duration, dur) - 0.08);
@@ -183,7 +201,7 @@ export class StudioAudioController {
         if (clipOffset < buf.duration) {
           const playLen = Math.min(buf.duration - clipOffset, sceneEnd - clampedOffset);
           vSource.start(now, clipOffset, playLen);
-          if (this.musicGain && audioSettings.autoDucking && !muted && now < fadeOutStart) {
+          if (this.musicGain && audioSettings.autoDucking && now < fadeOutStart) {
             const duckVol = effectiveMusicVol * 0.42;
             this.musicGain.gain.setTargetAtTime(duckVol, now, 0.05);
             const recoverAt = Math.min(fadeOutStart - 0.05, now + Math.max(0.05, playLen - 0.08));

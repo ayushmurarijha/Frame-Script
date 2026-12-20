@@ -18,8 +18,51 @@ export interface FfmpegExportResult extends ExportResult {
 const RENDER_FPS = 24;
 const FRAME_BATCH_SIZE = 16;
 
+export function quantizeScenesForFps(scenes: SceneItem[], fps = RENDER_FPS): SceneItem[] {
+  return scenes.map((s) => {
+    const safeDur = Math.max(0.5, s.duration);
+    const frameCount = Math.max(12, Math.ceil(safeDur * fps - 1e-6));
+    return {
+      ...s,
+      duration: frameCount / fps,
+    };
+  });
+}
+
 function yieldToBrowser(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  maxAttempts = 3,
+): Promise<Response> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (init.signal?.aborted) {
+      throw new Error('Export cancelled.');
+    }
+    try {
+      const resp = await fetch(url, init);
+      const isRetryableStatus =
+        resp.status === 429 || resp.status === 502 || resp.status === 503 || resp.status === 504;
+      if (!isRetryableStatus || attempt + 1 >= maxAttempts) {
+        return resp;
+      }
+      lastErr = new Error(`HTTP ${resp.status}`);
+    } catch (err) {
+      if (init.signal?.aborted || (err instanceof Error && err.message === 'Export cancelled.')) {
+        throw new Error('Export cancelled.');
+      }
+      lastErr = err;
+      if (attempt + 1 >= maxAttempts) {
+        throw err;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 600 * Math.pow(2, attempt)));
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Render upload failed.');
 }
 
 async function renderMasterMixWavBytes(params: {
@@ -33,7 +76,8 @@ async function renderMasterMixWavBytes(params: {
     1,
     scenes.reduce((sum, s) => sum + Math.max(0.5, s.duration), 0),
   );
-  const sampleRate = 44100;
+  // Use 24kHz stereo for 10–30+ min timelines (matches Gemini TTS native rate while halving WAV size & RAM)
+  const sampleRate = totalDuration > 600 ? 24000 : 44100;
   const totalSamples = Math.max(sampleRate, Math.ceil((totalDuration + 0.15) * sampleRate));
   const offline = new OfflineAudioContext(2, totalSamples, sampleRate);
 
@@ -147,6 +191,10 @@ export async function exportProjectWithFfmpeg(params: {
     throw new Error('No scenes to export.');
   }
 
+  // Quantize scene durations to integer frames at RENDER_FPS so master WAV voice cues and
+  // concatenated MP4 scene segments never accumulate rounding drift over long timelines.
+  const quantizedScenes = quantizeScenesForFps(scenes, RENDER_FPS);
+
   const { width, height } = getCanvasDimensions(aspectRatio, resolution);
   let jobId = '';
 
@@ -158,7 +206,7 @@ export async function exportProjectWithFfmpeg(params: {
 
   try {
     onProgress(2, `Initializing ${resolution.toUpperCase()} FFmpeg render...`);
-    onLog?.('FFmpeg Export', `Starting ${width}x${height} @ ${RENDER_FPS}fps render for ${scenes.length} scenes.`);
+    onLog?.('FFmpeg Export', `Starting ${width}x${height} @ ${RENDER_FPS}fps render for ${quantizedScenes.length} scenes.`);
 
     // 1. Initialize server FFmpeg workspace
     const initResp = await fetch('/api/render/init', {
@@ -173,29 +221,51 @@ export async function exportProjectWithFfmpeg(params: {
     }
     jobId = initData.jobId;
 
-    // 2. Render master stereo WAV track (voice + music + SFX + fadeout) and upload binary
+    // 2. Render master stereo WAV track (voice + music + SFX + fadeout) aligned to exact frame boundaries
     checkAborted();
     onProgress(5, 'Mixing master studio audio (voice + music + SFX)...');
     const wavBytes = await renderMasterMixWavBytes({
-      scenes,
+      scenes: quantizedScenes,
       audioSettings,
       voiceBuffers,
       musicBuffer,
     });
     checkAborted();
 
-    const wavBlob = new Blob([new Uint8Array(wavBytes)], { type: 'application/octet-stream' });
-    const audioResp = await fetch(`/api/render/audio/${encodeURIComponent(jobId)}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream' },
-      signal,
-      body: wavBlob,
-    });
-    if (!audioResp.ok) {
-      const audioErr = await parseJsonResponse<{ error?: string }>(audioResp);
-      throw new Error(audioErr.error || 'Failed to upload master audio track.');
+    const AUDIO_CHUNK_BYTES = 3 * 1024 * 1024;
+    const totalAudioChunks = Math.max(1, Math.ceil(wavBytes.byteLength / AUDIO_CHUNK_BYTES));
+    for (let cIdx = 0; cIdx < totalAudioChunks; cIdx++) {
+      checkAborted();
+      const startByte = cIdx * AUDIO_CHUNK_BYTES;
+      const endByte = Math.min(wavBytes.byteLength, startByte + AUDIO_CHUNK_BYTES);
+      const chunkSlice = wavBytes.subarray(startByte, endByte);
+      const chunkBlob = new Blob([new Uint8Array(chunkSlice)], { type: 'application/octet-stream' });
+
+      if (totalAudioChunks > 1) {
+        onProgress(
+          5 + Math.round(((cIdx + 1) / totalAudioChunks) * 4),
+          `Uploading studio audio (${cIdx + 1}/${totalAudioChunks})...`,
+        );
+      }
+
+      const audioResp = await fetchWithRetry(
+        `/api/render/audio/${encodeURIComponent(jobId)}?append=${cIdx > 0 ? '1' : '0'}&offset=${startByte}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          signal,
+          body: chunkBlob,
+        },
+      );
+      if (!audioResp.ok) {
+        const audioErr = await parseJsonResponse<{ error?: string }>(audioResp);
+        throw new Error(audioErr.error || 'Failed to upload master audio track.');
+      }
     }
     onLog?.('FFmpeg Audio', `Mixed & uploaded ${(wavBytes.byteLength / (1024 * 1024)).toFixed(2)} MB studio WAV.`);
+
+    const totalRenderDuration = quantizedScenes.reduce((sum, s) => sum + s.duration, 0);
+    const frameBatchSize = totalRenderDuration > 300 ? 24 : FRAME_BATCH_SIZE;
 
     // 3. Render scenes one by one onto offscreen canvas and encode segments immediately
     const canvas = document.createElement('canvas');
@@ -207,29 +277,31 @@ export async function exportProjectWithFfmpeg(params: {
     }
 
     let sceneStartTimelineSec = 0;
-    for (let sceneIdx = 0; sceneIdx < scenes.length; sceneIdx++) {
+    for (let sceneIdx = 0; sceneIdx < quantizedScenes.length; sceneIdx++) {
       checkAborted();
-      const scene = scenes[sceneIdx];
-      const dur = Math.max(0.5, scene.duration);
+      const scene = quantizedScenes[sceneIdx];
+      const dur = scene.duration;
       const sceneFrameCount = Math.max(12, Math.round(dur * RENDER_FPS));
 
-      const basePct = 10 + Math.round((sceneIdx / scenes.length) * 76);
+      const basePct = 10 + Math.round((sceneIdx / quantizedScenes.length) * 76);
       onProgress(
         basePct,
-        `Rendering scene ${sceneIdx + 1} / ${scenes.length} (${resolution.toUpperCase()})...`,
+        `Rendering scene ${sceneIdx + 1} / ${quantizedScenes.length} (${resolution.toUpperCase()})...`,
       );
 
       let frameBatch: string[] = [];
       let batchStartIndex = 0;
+      let batchBytes = 0;
+      const MAX_BATCH_BYTES = 2_200_000;
 
       for (let f = 0; f < sceneFrameCount; f++) {
         checkAborted();
-        const t = sceneStartTimelineSec + f / RENDER_FPS;
+        const t = sceneStartTimelineSec + f / RENDER_FPS + 1e-4;
         renderTimelineFrame(
           ctx,
           width,
           height,
-          scenes,
+          quantizedScenes,
           t,
           subtitles,
           imageCache,
@@ -237,10 +309,16 @@ export async function exportProjectWithFfmpeg(params: {
           voiceBuffers,
         );
 
-        frameBatch.push(canvas.toDataURL('image/jpeg', 0.9));
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+        frameBatch.push(dataUrl);
+        batchBytes += dataUrl.length;
 
-        if (frameBatch.length >= FRAME_BATCH_SIZE || f === sceneFrameCount - 1) {
-          const uploadResp = await fetch('/api/render/scene-frames', {
+        if (
+          frameBatch.length >= frameBatchSize ||
+          batchBytes >= MAX_BATCH_BYTES ||
+          f === sceneFrameCount - 1
+        ) {
+          const uploadResp = await fetchWithRetry('/api/render/scene-frames', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             signal,
@@ -257,12 +335,13 @@ export async function exportProjectWithFfmpeg(params: {
           }
           batchStartIndex += frameBatch.length;
           frameBatch = [];
+          batchBytes = 0;
           await yieldToBrowser();
         }
       }
 
       // Immediately encode this scene into a standalone H.264 segment & purge raw JPEGs on disk
-      const encResp = await fetch('/api/render/encode-scene', {
+      const encResp = await fetchWithRetry('/api/render/encode-scene', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal,
@@ -279,13 +358,13 @@ export async function exportProjectWithFfmpeg(params: {
     // 4. Concatenate all segments & mux studio AAC audio into final MP4
     checkAborted();
     onProgress(90, 'Stitching scenes & mastering final MP4...');
-    onLog?.('FFmpeg Stitch', `Concatenating ${scenes.length} H.264 segments with AAC audio...`);
+    onLog?.('FFmpeg Stitch', `Concatenating ${quantizedScenes.length} H.264 segments with AAC audio...`);
 
-    const finResp = await fetch('/api/render/finalize', {
+    const finResp = await fetchWithRetry('/api/render/finalize', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal,
-      body: JSON.stringify({ jobId, sceneCount: scenes.length }),
+      body: JSON.stringify({ jobId, sceneCount: quantizedScenes.length }),
     });
     const finData = await parseJsonResponse<{ sizeBytes?: number; error?: string }>(finResp);
     if (!finResp.ok) {

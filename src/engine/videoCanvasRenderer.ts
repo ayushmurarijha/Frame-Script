@@ -15,7 +15,12 @@ import {
   drawEditorialNameplate,
   getCachedBlurredBackdrop,
 } from './cinematicEffects';
-import { renderNarratorAvatar } from './narratorAvatarRenderer';
+import { renderNarratorAvatar, sampleNarratorVoiceEnvelope } from './narratorAvatarRenderer';
+import {
+  computeCalloutTriggerTime,
+  computeSpeechSyncedProgress,
+  computeSpeechWindowBounds,
+} from './speechMotionSync';
 import { getStickmanPalette, renderStickmanPanel } from './stickmanRenderer';
 import { renderStoryMotionScene } from './storyMotionRenderer';
 import { renderSubtitles } from './subtitleRenderer';
@@ -88,6 +93,12 @@ function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
 }
 
+function getResScale(ctx: CanvasRenderingContext2D, fallbackW: number, fallbackH: number): number {
+  const cw = ctx.canvas?.width || fallbackW;
+  const ch = ctx.canvas?.height || fallbackH;
+  return Math.max(0.5, Math.min(cw, ch) / 720);
+}
+
 /**
  * Draws an image with guaranteed edge-to-edge coverage (ZERO black seam glitches on any pan/zoom)
  * and face-safe vertical focal bias for portraits or balanced horizon bias for wide B-roll.
@@ -133,6 +144,7 @@ function drawPhotoPanel(
   options?: { showNameplate?: boolean; showCallout?: boolean },
 ) {
   const { x, y, w, h } = rect;
+  const resScale = getResScale(ctx, w, h);
   const mood: CinematicMood = scene.cinematicMood || (mode === 'cinematic' ? 'teal-amber' : 'golden-epic');
   const focalBiasY = mode === 'celebrity' ? 0.24 : 0.44;
 
@@ -150,14 +162,16 @@ function drawPhotoPanel(
     const boxRatio = w / h;
     const cam = getCameraTransform(scene.cameraMotion, progress);
 
-    // Prevent blurry upscaling: if aspect mismatch is extreme OR the source photo would be
-    // stretched >1.5x to cover the frame, present it in a razor-sharp cinema studio frame over bokeh
+    // Evaluate upscaling threshold in canonical 720p reference dimensions so 1080p export
+    // never flips a full-bleed preview photo into a framed inset card.
+    const refW = w / resScale;
+    const refH = h / resScale;
     const severeMismatch =
       mode === 'celebrity'
         ? imgRatio / boxRatio < 0.65 || imgRatio / boxRatio > 1.8
         : imgRatio / boxRatio < 0.52 || imgRatio / boxRatio > 2.15;
     const wouldBlurFullBleed =
-      Math.max(w / img.naturalWidth, h / img.naturalHeight) > 1.52;
+      Math.max(refW / img.naturalWidth, refH / img.naturalHeight) > 1.52;
 
     if (severeMismatch || wouldBlurFullBleed) {
       // Cached pre-blurred ambient backdrop (zero 60fps ctx.filter lag!)
@@ -171,7 +185,7 @@ function drawPhotoPanel(
         ctx.drawImage(blurred, x + (w - bw) / 2, y + (h - bh) / 2, bw, bh);
       }
 
-      // Framed crisp portrait/shot in center capped near native sharpness (exact aspect ratio, never fuzzy!)
+      // Framed crisp portrait/shot in center scaled identically across 720p preview & 1080p export
       const pad = Math.min(w, h) * 0.08;
       const availW = w - pad * 2;
       const availH = h - pad * 2;
@@ -180,31 +194,35 @@ function drawPhotoPanel(
         maxScaleForBox,
         Math.max((w * 0.38) / img.naturalWidth, (h * 0.56) / img.naturalHeight),
       );
-      const cardScale = Math.min(maxScaleForBox, Math.max(minScaleForPresence, Math.min(1.25, maxScaleForBox)));
+      const cardScale = Math.min(
+        maxScaleForBox,
+        Math.max(minScaleForPresence, Math.min(1.25 * resScale, maxScaleForBox)),
+      );
       const fw = img.naturalWidth * cardScale;
       const fh = img.naturalHeight * cardScale;
       const fx = x + (w - fw) / 2;
       const fy = y + (h - fh) / 2 - h * 0.025;
+      const cornerR = 12 * resScale;
 
       // Soft cinema drop shadow
       ctx.save();
       ctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
-      ctx.shadowBlur = 36;
-      ctx.shadowOffsetY = 14;
-      drawRoundedRectPath(ctx, fx, fy, fw, fh, 12);
+      ctx.shadowBlur = 36 * resScale;
+      ctx.shadowOffsetY = 14 * resScale;
+      drawRoundedRectPath(ctx, fx, fy, fw, fh, cornerR);
       ctx.fillStyle = '#000';
       ctx.fill();
       ctx.restore();
 
       ctx.save();
-      drawRoundedRectPath(ctx, fx, fy, fw, fh, 12);
+      drawRoundedRectPath(ctx, fx, fy, fw, fh, cornerR);
       ctx.clip();
       drawSeamlessCoverImage(ctx, img, fx, fy, fw, fh, cam, focalBiasY);
       ctx.restore();
 
       ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
-      ctx.lineWidth = 1.5;
-      drawRoundedRectPath(ctx, fx, fy, fw, fh, 12);
+      ctx.lineWidth = 1.5 * resScale;
+      drawRoundedRectPath(ctx, fx, fy, fw, fh, cornerR);
       ctx.stroke();
     } else {
       drawSeamlessCoverImage(ctx, img, x, y, w, h, cam, focalBiasY);
@@ -236,7 +254,15 @@ function drawPhotoPanel(
 
   // Animated kinetic documentary stat / milestone callout in upper-right safe zone
   if (options?.showCallout !== false && scene.calloutStat) {
-    drawCinematicCallout(ctx, rect, scene.calloutStat, localTime, mood, false);
+    drawCinematicCallout(
+      ctx,
+      rect,
+      scene.calloutStat,
+      localTime,
+      mood,
+      false,
+      computeCalloutTriggerTime(scene.calloutStat, scene),
+    );
   }
 
   ctx.restore();
@@ -255,6 +281,7 @@ function drawStatCardPanel(
   const rect = { x: 0, y: 0, w: width, h: height };
   const isVertical = height > width;
   const minDim = Math.min(width, height);
+  const resScale = getResScale(ctx, width, height);
 
   ctx.save();
   // Rich moody foundation with optional subtle background photo wash
@@ -266,8 +293,17 @@ function drawStatCardPanel(
     if (blurred) {
       ctx.save();
       ctx.globalAlpha = 0.34;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
       const cam = getCameraTransform(scene.cameraMotion || 'zoom-in', progress);
-      drawSeamlessCoverImage(ctx, img, 0, 0, width, height, cam, 0.45);
+      const minSafeScale = 1.0 + 2 * Math.max(Math.abs(cam.tx), Math.abs(cam.ty)) + 0.04;
+      const effScale = Math.max(cam.scale, minSafeScale);
+      const bgScale = Math.max(width / blurred.width, height / blurred.height) * effScale;
+      const bw = blurred.width * bgScale;
+      const bh = blurred.height * bgScale;
+      const dx = clamp((width - bw) * 0.5 + cam.tx * width, width - bw, 0);
+      const dy = clamp((height - bh) * 0.45 + cam.ty * height, height - bh, 0);
+      ctx.drawImage(blurred, dx, dy, bw, bh);
       ctx.restore();
     }
   } else {
@@ -296,7 +332,7 @@ function drawStatCardPanel(
 
   // Subtle architectural grid lines
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.045)';
-  ctx.lineWidth = 1;
+  ctx.lineWidth = Math.max(1, resScale);
   const step = Math.round(minDim * 0.085);
   for (let gx = step; gx < width; gx += step) {
     ctx.beginPath();
@@ -318,15 +354,15 @@ function drawStatCardPanel(
   const cardW = isVertical ? width * 0.84 : Math.min(width * 0.74, height * 1.28);
   const cardH = isVertical ? height * 0.42 : height * 0.56;
   const cardX = (width - cardW) / 2;
-  const cardY = (height - cardH) * (isVertical ? 0.36 : 0.43) + (1 - easeOut) * 26 + floatY;
+  const cardY = (height - cardH) * (isVertical ? 0.36 : 0.43) + (1 - easeOut) * 26 * resScale + floatY;
 
   ctx.save();
   ctx.globalAlpha = easeOut;
 
   // Card shadow + glass backdrop
   ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
-  ctx.shadowBlur = 42;
-  ctx.shadowOffsetY = 18;
+  ctx.shadowBlur = 42 * resScale;
+  ctx.shadowOffsetY = 18 * resScale;
   drawRoundedRectPath(ctx, cardX, cardY, cardW, cardH, Math.round(minDim * 0.025));
   const cardGrad = ctx.createLinearGradient(cardX, cardY, cardX + cardW, cardY + cardH);
   cardGrad.addColorStop(0, 'rgba(21, 26, 35, 0.92)');
@@ -393,12 +429,13 @@ function drawStatCardPanel(
     return lines;
   };
 
+  const heroStep = Math.max(2, Math.round(3 * resScale));
   while (heroSize > Math.round(minDim * 0.04)) {
     ctx.font = `800 ${heroSize}px "Space Grotesk", "Inter", system-ui, sans-serif`;
     const testLines = wrapLines(heroMetric, ctx.font, maxTextW, 2);
     const widest = Math.max(...testLines.map((l) => ctx.measureText(l).width), 0);
     if (widest <= maxTextW) break;
-    heroSize -= 3;
+    heroSize -= heroStep;
   }
 
   const heroFont = `800 ${heroSize}px "Space Grotesk", "Inter", system-ui, sans-serif`;
@@ -429,11 +466,19 @@ function drawStatCardPanel(
   const trackW = cardW * 0.42;
   const trackX = (width - trackW) / 2;
   const trackY = cardY + cardH * 0.88;
+  const trackH = Math.max(3, Math.round(4 * resScale));
   ctx.fillStyle = 'rgba(255, 255, 255, 0.1)';
-  drawRoundedRectPath(ctx, trackX, trackY, trackW, 4, 2);
+  drawRoundedRectPath(ctx, trackX, trackY, trackW, trackH, trackH / 2);
   ctx.fill();
   ctx.fillStyle = '#F59E0B';
-  drawRoundedRectPath(ctx, trackX, trackY, Math.max(8, trackW * clamp(progress, 0.04, 1)), 4, 2);
+  drawRoundedRectPath(
+    ctx,
+    trackX,
+    trackY,
+    Math.max(8 * resScale, trackW * clamp(progress, 0.04, 1)),
+    trackH,
+    trackH / 2,
+  );
   ctx.fill();
 
   ctx.restore();
@@ -448,33 +493,47 @@ export function renderSceneVisualOnly(
   scene: SceneItem,
   localTime: number,
   imageCache: Map<string, HTMLImageElement>,
+  voiceBuffer?: AudioBuffer,
+  syncOffsetMs = 0,
 ) {
   const duration = Math.max(0.5, scene.duration);
-  const progress = Math.max(0, Math.min(1, localTime / duration));
+  const speechProgress = computeSpeechSyncedProgress(scene, localTime, duration);
+  const { firstVoicedSec } = computeSpeechWindowBounds(scene, duration);
+  const cameraProgress = clamp(localTime / duration, 0, 1);
   const img = scene.selectedPhotoUrl ? imageCache.get(scene.selectedPhotoUrl) ?? null : null;
   const mood: CinematicMood = scene.cinematicMood || 'teal-amber';
+  const calloutTriggerSec = scene.calloutStat
+    ? computeCalloutTriggerTime(scene.calloutStat, scene)
+    : firstVoicedSec;
 
   if (scene.visualType === 'stat-card') {
-    drawStatCardPanel(ctx, width, height, scene, img, progress, localTime);
+    drawStatCardPanel(ctx, width, height, scene, img, speechProgress, localTime);
   } else if (scene.visualType === 'ai-art') {
-    drawPhotoPanel(ctx, { x: 0, y: 0, w: width, h: height }, img, scene, progress, localTime, 'cinematic');
+    drawPhotoPanel(ctx, { x: 0, y: 0, w: width, h: height }, img, scene, cameraProgress, localTime, 'cinematic');
   } else if (scene.visualType === 'motion-story') {
-    renderStoryMotionScene(ctx, width, height, scene, progress, localTime, imageCache);
+    renderStoryMotionScene(ctx, width, height, scene, speechProgress, localTime, imageCache);
     drawCinematicPostProcess(ctx, { x: 0, y: 0, w: width, h: height }, mood, localTime, {
       intensity: 0.68,
     });
   } else if (scene.visualType === 'cinematic') {
-    drawPhotoPanel(ctx, { x: 0, y: 0, w: width, h: height }, img, scene, progress, localTime, 'cinematic');
+    drawPhotoPanel(ctx, { x: 0, y: 0, w: width, h: height }, img, scene, cameraProgress, localTime, 'cinematic');
   } else if (scene.visualType === 'celebrity') {
-    drawPhotoPanel(ctx, { x: 0, y: 0, w: width, h: height }, img, scene, progress, localTime, 'celebrity');
+    drawPhotoPanel(ctx, { x: 0, y: 0, w: width, h: height }, img, scene, cameraProgress, localTime, 'celebrity');
   } else if (scene.visualType === 'stickman') {
     const pal = getStickmanPalette(scene.bgTheme);
+    const voiceEnv = sampleNarratorVoiceEnvelope(voiceBuffer, localTime, scene, syncOffsetMs);
     renderStickmanPanel(
       ctx,
       { x: 0, y: 0, w: width, h: height },
       scene.stickman,
       scene.bgTheme,
       localTime,
+      {
+        voiceEnergy: voiceEnv.energy,
+        isSpeaking: voiceEnv.isSpeaking,
+        speechProgress,
+        firstVoicedSec,
+      },
     );
     drawCinematicPostProcess(ctx, { x: 0, y: 0, w: width, h: height }, mood, localTime, {
       isLightScene: pal.isLight,
@@ -488,12 +547,14 @@ export function renderSceneVisualOnly(
         localTime,
         mood,
         pal.isLight,
+        calloutTriggerSec,
       );
     }
   } else {
-    // Split composition: cinematic portrait/B-roll + animated stickman commentator
+    // Split composition: cinematic portrait/B-roll + audio-synced stickman commentator
     const isVertical = height > width;
     const pal = getStickmanPalette(scene.bgTheme);
+    const voiceEnv = sampleNarratorVoiceEnvelope(voiceBuffer, localTime, scene, syncOffsetMs);
 
     if (isVertical) {
       const topH = Math.round(height * 0.52);
@@ -502,7 +563,7 @@ export function renderSceneVisualOnly(
         { x: 0, y: 0, w: width, h: topH },
         img,
         scene,
-        progress,
+        cameraProgress,
         localTime,
         'celebrity',
         { showCallout: true },
@@ -513,17 +574,25 @@ export function renderSceneVisualOnly(
         scene.stickman,
         scene.bgTheme,
         localTime,
-        { hideLabel: true },
+        {
+          hideLabel: true,
+          voiceEnergy: voiceEnv.energy,
+          isSpeaking: voiceEnv.isSpeaking,
+          speechProgress,
+          firstVoicedSec,
+        },
       );
       // Sleek luminous cinema divider seam
-      const divGrad = ctx.createLinearGradient(0, topH - 14, 0, topH + 14);
+      const resScale = getResScale(ctx, width, height);
+      const divHalf = 14 * resScale;
+      const divGrad = ctx.createLinearGradient(0, topH - divHalf, 0, topH + divHalf);
       divGrad.addColorStop(0, 'rgba(0,0,0,0)');
       divGrad.addColorStop(0.5, 'rgba(0,0,0,0.65)');
       divGrad.addColorStop(1, 'rgba(0,0,0,0)');
       ctx.fillStyle = divGrad;
-      ctx.fillRect(0, topH - 14, width, 28);
+      ctx.fillRect(0, topH - divHalf, width, divHalf * 2);
       ctx.fillStyle = 'rgba(255,255,255,0.22)';
-      ctx.fillRect(0, topH - 1, width, 2);
+      ctx.fillRect(0, topH - resScale, width, 2 * resScale);
     } else {
       const leftW = Math.round(width * 0.54);
       drawPhotoPanel(
@@ -531,7 +600,7 @@ export function renderSceneVisualOnly(
         { x: 0, y: 0, w: leftW, h: height },
         img,
         scene,
-        progress,
+        cameraProgress,
         localTime,
         'celebrity',
         { showCallout: false },
@@ -542,7 +611,14 @@ export function renderSceneVisualOnly(
         scene.stickman,
         scene.bgTheme,
         localTime,
-        { facing: -1, hideLabel: true },
+        {
+          facing: -1,
+          hideLabel: true,
+          voiceEnergy: voiceEnv.energy,
+          isSpeaking: voiceEnv.isSpeaking,
+          speechProgress,
+          firstVoicedSec,
+        },
       );
       drawCinematicPostProcess(
         ctx,
@@ -552,15 +628,17 @@ export function renderSceneVisualOnly(
         { isLightScene: pal.isLight, intensity: pal.isLight ? 0.45 : 0.65 },
       );
 
-      // Soft split seam shadow + crisp 1.5px divider
-      const seamShadow = ctx.createLinearGradient(leftW - 18, 0, leftW + 18, 0);
+      // Soft split seam shadow + crisp divider scaled to export resolution
+      const resScale = getResScale(ctx, width, height);
+      const seamHalf = 18 * resScale;
+      const seamShadow = ctx.createLinearGradient(leftW - seamHalf, 0, leftW + seamHalf, 0);
       seamShadow.addColorStop(0, 'rgba(0,0,0,0)');
       seamShadow.addColorStop(0.5, 'rgba(0,0,0,0.58)');
       seamShadow.addColorStop(1, 'rgba(0,0,0,0)');
       ctx.fillStyle = seamShadow;
-      ctx.fillRect(leftW - 18, 0, 36, height);
+      ctx.fillRect(leftW - seamHalf, 0, seamHalf * 2, height);
       ctx.fillStyle = 'rgba(255,255,255,0.2)';
-      ctx.fillRect(leftW - 1, 0, 2, height);
+      ctx.fillRect(leftW - resScale, 0, 2 * resScale, height);
 
       if (scene.calloutStat) {
         drawCinematicCallout(
@@ -570,6 +648,7 @@ export function renderSceneVisualOnly(
           localTime,
           mood,
           pal.isLight,
+          calloutTriggerSec,
         );
       }
     }
@@ -608,6 +687,7 @@ function compositeTransition(
   t: number,
   transition: SceneTransition,
 ) {
+  const resScale = getResScale(ctx, width, height);
   const ease = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
 
   switch (transition) {
@@ -644,12 +724,13 @@ function compositeTransition(
       ctx.drawImage(nextC, width - shift, 0);
       // Soft motion seam blend
       const seamX = width - shift;
-      const seam = ctx.createLinearGradient(seamX - 24, 0, seamX + 24, 0);
+      const seamHalf = 24 * resScale;
+      const seam = ctx.createLinearGradient(seamX - seamHalf, 0, seamX + seamHalf, 0);
       seam.addColorStop(0, 'rgba(0,0,0,0)');
       seam.addColorStop(0.5, 'rgba(0,0,0,0.45)');
       seam.addColorStop(1, 'rgba(0,0,0,0)');
       ctx.fillStyle = seam;
-      ctx.fillRect(seamX - 24, 0, 48, height);
+      ctx.fillRect(seamX - seamHalf, 0, seamHalf * 2, height);
       break;
     }
 
@@ -700,7 +781,7 @@ function compositeTransition(
       // Subtle glowing cut edge
       ctx.save();
       ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
-      ctx.lineWidth = 2;
+      ctx.lineWidth = 2 * resScale;
       ctx.beginPath();
       ctx.moveTo(edgeX, 0);
       ctx.lineTo(edgeX - skew, height);
@@ -733,22 +814,24 @@ export function renderTimelineFrame(
   voiceBuffers?: Map<string, AudioBuffer>,
 ) {
   ctx.clearRect(0, 0, width, height);
+  ctx.fillStyle = '#0B0E13';
+  ctx.fillRect(0, 0, width, height);
 
   if (scenes.length === 0) {
-    ctx.fillStyle = '#0B0E13';
-    ctx.fillRect(0, 0, width, height);
     return;
   }
 
-  // Locate active scene & local time
+  // Locate active scene & local time (1e-4 epsilon prevents float accumulation picking previous scene on frame 0)
   let elapsed = 0;
   let activeIdx = scenes.length - 1;
   let localTime = 0;
+  let activeDur = Math.max(0.5, scenes[activeIdx].duration);
 
   for (let i = 0; i < scenes.length; i++) {
     const dur = Math.max(0.5, scenes[i].duration);
-    if (currentTime < elapsed + dur || i === scenes.length - 1) {
+    if (currentTime + 1e-4 < elapsed + dur || i === scenes.length - 1) {
       activeIdx = i;
+      activeDur = dur;
       localTime = Math.max(0, Math.min(dur, currentTime - elapsed));
       break;
     }
@@ -756,13 +839,28 @@ export function renderTimelineFrame(
   }
 
   const activeScene = scenes[activeIdx];
+  const syncOffsetMs = subtitles.syncOffsetMs ?? 0;
+  const activeVoiceBuffer = voiceBuffers?.get(activeScene.id);
   const transitionType: SceneTransition = activeScene.transition || 'crossfade';
-  const transitionDur = transitionType === 'whip-pan' ? 0.28 : 0.36;
+  const prevBaseDur = transitionType === 'whip-pan' ? 0.22 : 0.26;
+  const prevScene = activeIdx > 0 ? scenes[activeIdx - 1] : null;
+  const cappedPrevDur = prevScene
+    ? Math.min(prevBaseDur, Math.max(0.5, prevScene.duration) * 0.35, activeDur * 0.35)
+    : 0;
+  const halfPrev = cappedPrevDur * 0.5;
+
+  const nextScene = activeIdx < scenes.length - 1 ? scenes[activeIdx + 1] : null;
+  const nextType: SceneTransition = nextScene?.transition || 'crossfade';
+  const nextBaseDur = nextType === 'whip-pan' ? 0.22 : 0.26;
+  const cappedNextDur = nextScene
+    ? Math.min(nextBaseDur, activeDur * 0.35, Math.max(0.5, nextScene.duration) * 0.35)
+    : 0;
+  const halfNext = cappedNextDur * 0.5;
+  const remaining = activeDur - localTime;
   const totalDur = scenes.reduce((sum, s) => sum + Math.max(0.5, s.duration), 0);
 
-  // Clean offscreen-composited scene transitions (eliminates alpha ghosting & pop-jump glitches!)
-  if (activeIdx > 0 && localTime < transitionDur) {
-    const prevScene = scenes[activeIdx - 1];
+  // Center scene transitions across inter-scene pauses so incoming visual is already dominant at word #1!
+  if (prevScene && localTime < halfPrev) {
     const buffers = ensureTransitionBuffers(width, height);
     if (buffers) {
       const pCtx = buffers.prevC.getContext('2d');
@@ -775,27 +873,81 @@ export function renderTimelineFrame(
           width,
           height,
           prevScene,
-          Math.max(0, prevScene.duration - 0.03),
+          Math.max(0.5, prevScene.duration),
           imageCache,
+          voiceBuffers?.get(prevScene.id),
+          syncOffsetMs,
         );
-        renderSceneVisualOnly(nCtx, width, height, activeScene, localTime, imageCache);
+        renderSceneVisualOnly(
+          nCtx,
+          width,
+          height,
+          activeScene,
+          localTime,
+          imageCache,
+          activeVoiceBuffer,
+          syncOffsetMs,
+        );
         compositeTransition(
           ctx,
           buffers.prevC,
           buffers.nextC,
           width,
           height,
-          Math.max(0, Math.min(1, localTime / transitionDur)),
+          clamp((halfPrev + localTime) / Math.max(0.08, cappedPrevDur), 0, 1),
           transitionType,
         );
       } else {
-        renderSceneVisualOnly(ctx, width, height, activeScene, localTime, imageCache);
+        renderSceneVisualOnly(ctx, width, height, activeScene, localTime, imageCache, activeVoiceBuffer, syncOffsetMs);
       }
     } else {
-      renderSceneVisualOnly(ctx, width, height, activeScene, localTime, imageCache);
+      renderSceneVisualOnly(ctx, width, height, activeScene, localTime, imageCache, activeVoiceBuffer, syncOffsetMs);
+    }
+  } else if (nextScene && remaining < halfNext) {
+    const buffers = ensureTransitionBuffers(width, height);
+    if (buffers) {
+      const pCtx = buffers.prevC.getContext('2d');
+      const nCtx = buffers.nextC.getContext('2d');
+      if (pCtx && nCtx) {
+        pCtx.clearRect(0, 0, width, height);
+        nCtx.clearRect(0, 0, width, height);
+        renderSceneVisualOnly(
+          pCtx,
+          width,
+          height,
+          activeScene,
+          localTime,
+          imageCache,
+          activeVoiceBuffer,
+          syncOffsetMs,
+        );
+        renderSceneVisualOnly(
+          nCtx,
+          width,
+          height,
+          nextScene,
+          0,
+          imageCache,
+          voiceBuffers?.get(nextScene.id),
+          syncOffsetMs,
+        );
+        compositeTransition(
+          ctx,
+          buffers.prevC,
+          buffers.nextC,
+          width,
+          height,
+          clamp((halfNext - remaining) / Math.max(0.08, cappedNextDur), 0, 1),
+          nextType,
+        );
+      } else {
+        renderSceneVisualOnly(ctx, width, height, activeScene, localTime, imageCache, activeVoiceBuffer, syncOffsetMs);
+      }
+    } else {
+      renderSceneVisualOnly(ctx, width, height, activeScene, localTime, imageCache, activeVoiceBuffer, syncOffsetMs);
     }
   } else {
-    renderSceneVisualOnly(ctx, width, height, activeScene, localTime, imageCache);
+    renderSceneVisualOnly(ctx, width, height, activeScene, localTime, imageCache, activeVoiceBuffer, syncOffsetMs);
   }
 
   // Narrator avatar overlay (voice-reactive studio presenter)

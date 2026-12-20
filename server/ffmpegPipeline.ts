@@ -9,7 +9,8 @@ const execFileAsync = promisify(execFile);
 
 const RENDER_ROOT = path.resolve(os.tmpdir(), 'framescript-renders');
 const FFMPEG_BIN = '/usr/bin/ffmpeg';
-const JOB_TTL_MS = 25 * 60 * 1000;
+const FFPROBE_BIN = '/usr/bin/ffprobe';
+const JOB_TTL_MS = 90 * 60 * 1000;
 
 interface RenderJobMeta {
   jobId: string;
@@ -21,6 +22,7 @@ interface RenderJobMeta {
   expiresAt: number;
   audioPath: string | null;
   encodedScenes: Set<number>;
+  segmentDurations: Map<number, number>;
   outputMp4Path: string | null;
 }
 
@@ -99,6 +101,7 @@ export function initRenderJob(params: {
     expiresAt: now + JOB_TTL_MS,
     audioPath: null,
     encodedScenes: new Set<number>(),
+    segmentDurations: new Map<number, number>(),
     outputMp4Path: null,
   };
   activeJobs.set(jobId, meta);
@@ -115,7 +118,7 @@ export function appendSceneFrames(params: {
   if (!isValidJobId(jobId)) throw new Error('Invalid render job ID.');
   const meta = activeJobs.get(jobId);
   if (!meta) throw new Error('Render job not found or expired.');
-  if (!Number.isInteger(sceneIndex) || sceneIndex < 0 || sceneIndex > 2000) {
+  if (!Number.isInteger(sceneIndex) || sceneIndex < 0 || sceneIndex > 5000) {
     throw new Error('Invalid scene index.');
   }
   if (!Array.isArray(framesDataUrls) || framesDataUrls.length === 0) {
@@ -152,7 +155,7 @@ export async function encodeSceneSegment(params: {
   if (!isValidJobId(jobId)) throw new Error('Invalid render job ID.');
   const meta = activeJobs.get(jobId);
   if (!meta) throw new Error('Render job not found or expired.');
-  if (!Number.isInteger(sceneIndex) || sceneIndex < 0 || sceneIndex > 2000) {
+  if (!Number.isInteger(sceneIndex) || sceneIndex < 0 || sceneIndex > 5000) {
     throw new Error('Invalid scene index.');
   }
 
@@ -171,7 +174,7 @@ export async function encodeSceneSegment(params: {
         '-i',
         framePattern,
         '-vf',
-        `scale=${meta.width}:${meta.height}:flags=lanczos`,
+        `scale=${meta.width}:${meta.height}:in_range=full:out_range=tv:out_color_matrix=bt709:flags=lanczos`,
         '-c:v',
         'libx264',
         '-preset',
@@ -180,11 +183,23 @@ export async function encodeSceneSegment(params: {
         '19',
         '-pix_fmt',
         'yuv420p',
+        '-color_primaries',
+        'bt709',
+        '-color_trc',
+        'bt709',
+        '-colorspace',
+        'bt709',
+        '-color_range',
+        'tv',
+        '-video_track_timescale',
+        '24000',
+        '-vsync',
+        'cfr',
         '-r',
         String(meta.fps),
         segmentPath,
       ],
-      { timeout: 120_000, maxBuffer: 10 * 1024 * 1024 },
+      { timeout: 180_000, maxBuffer: 16 * 1024 * 1024 },
     );
   } finally {
     // Always purge raw JPEG frames immediately to keep disk & RAM usage minimal across 40+ scenes
@@ -196,24 +211,65 @@ export async function encodeSceneSegment(params: {
   }
 
   meta.encodedScenes.add(sceneIndex);
+  try {
+    const probeBin = fs.existsSync(FFPROBE_BIN) ? FFPROBE_BIN : 'ffprobe';
+    const { stdout } = await execFileAsync(
+      probeBin,
+      [
+        '-v',
+        'error',
+        '-select_streams',
+        'v:0',
+        '-show_entries',
+        'stream=duration',
+        '-of',
+        'default=noprint_wrappers=1:nokey=1',
+        segmentPath,
+      ],
+      { timeout: 10_000 },
+    );
+    const parsedDur = parseFloat(stdout.trim());
+    if (Number.isFinite(parsedDur) && parsedDur > 0) {
+      meta.segmentDurations.set(sceneIndex, parsedDur);
+    }
+  } catch {
+    // fallback to -shortest during finalize if ffprobe is unavailable
+  }
   meta.expiresAt = Date.now() + JOB_TTL_MS;
   const stat = fs.statSync(segmentPath);
   return { sceneIndex, segmentBytes: stat.size };
 }
 
-export function saveJobMasterAudio(jobId: string, wavBuffer: Buffer): { sizeBytes: number } {
+export function saveJobMasterAudio(
+  jobId: string,
+  wavBuffer: Buffer,
+  append = false,
+  offsetByte?: number,
+): { sizeBytes: number } {
   if (!isValidJobId(jobId)) throw new Error('Invalid render job ID.');
   const meta = activeJobs.get(jobId);
   if (!meta) throw new Error('Render job not found or expired.');
-  if (!wavBuffer || wavBuffer.length < 44) {
+  if (!wavBuffer || (!append && wavBuffer.length < 44) || wavBuffer.length === 0) {
     throw new Error('Invalid audio track.');
   }
 
   const audioPath = resolveInsideJob(meta.jobDir, 'master.wav');
-  fs.writeFileSync(audioPath, wavBuffer);
+  if (typeof offsetByte === 'number' && Number.isInteger(offsetByte) && offsetByte >= 0 && fs.existsSync(audioPath)) {
+    const fd = fs.openSync(audioPath, 'r+');
+    try {
+      fs.writeSync(fd, wavBuffer, 0, wavBuffer.length, offsetByte);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } else if (append && fs.existsSync(audioPath)) {
+    fs.appendFileSync(audioPath, wavBuffer);
+  } else {
+    fs.writeFileSync(audioPath, wavBuffer);
+  }
   meta.audioPath = audioPath;
   meta.expiresAt = Date.now() + JOB_TTL_MS;
-  return { sizeBytes: wavBuffer.length };
+  const stat = fs.statSync(audioPath);
+  return { sizeBytes: stat.size };
 }
 
 export async function finalizeRenderJob(params: {
@@ -246,8 +302,19 @@ export async function finalizeRenderJob(params: {
   const outputPath = resolveInsideJob(meta.jobDir, 'final.mp4');
   const bin = fs.existsSync(FFMPEG_BIN) ? FFMPEG_BIN : 'ffmpeg';
 
-  const args = ['-y', '-f', 'concat', '-safe', '0', '-i', concatPath];
+  const args = ['-y', '-fflags', '+genpts', '-f', 'concat', '-safe', '0', '-i', concatPath];
   if (meta.audioPath && fs.existsSync(meta.audioPath)) {
+    let totalDuration = 0;
+    let hasAllDurations = true;
+    for (let i = 0; i < sceneCount; i++) {
+      const segDur = meta.segmentDurations.get(i);
+      if (typeof segDur !== 'number' || !Number.isFinite(segDur) || segDur <= 0) {
+        hasAllDurations = false;
+        break;
+      }
+      totalDuration += segDur;
+    }
+
     args.push(
       '-i',
       meta.audioPath,
@@ -257,7 +324,9 @@ export async function finalizeRenderJob(params: {
       'aac',
       '-b:a',
       '192k',
-      '-shortest',
+      ...(hasAllDurations && totalDuration > 0
+        ? ['-t', totalDuration.toFixed(6)]
+        : ['-shortest']),
       '-movflags',
       '+faststart',
       outputPath,
@@ -267,8 +336,8 @@ export async function finalizeRenderJob(params: {
   }
 
   await execFileAsync(bin, args, {
-    timeout: 240_000,
-    maxBuffer: 12 * 1024 * 1024,
+    timeout: 600_000,
+    maxBuffer: 24 * 1024 * 1024,
   });
 
   // Clean up per-scene segments & intermediate audio immediately after final stitch

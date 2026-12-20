@@ -41,6 +41,7 @@ interface VideoMonitorProps {
   subtitles: SubtitleSettings;
   narrator: NarratorAvatarSettings;
   currentTime: number;
+  getPlaybackTime?: () => number;
   totalDuration: number;
   isPlaying: boolean;
   muted: boolean;
@@ -85,6 +86,7 @@ export function VideoMonitor({
   subtitles,
   narrator,
   currentTime,
+  getPlaybackTime,
   totalDuration,
   isPlaying,
   muted,
@@ -111,6 +113,8 @@ export function VideoMonitor({
 }: VideoMonitorProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const { width, height } = getCanvasDimensions(aspectRatio, '720p');
+  const latestTimeRef = useRef<number>(currentTime);
+  latestTimeRef.current = currentTime;
 
   const [driveAuth, setDriveAuth] = useState<DriveAuthState>(() => getDriveAuthState());
   const [driveUploading, setDriveUploading] = useState(false);
@@ -130,8 +134,38 @@ export function VideoMonitor({
     setDriveProgress(0);
   }, [exportResult?.url]);
 
-  // Redraw canvas whenever playhead, scene edits, subtitles, narrator avatar, or images update
+  // Direct 60fps canvas loop synced directly to audio clock during playback (zero React re-render delay)
   useEffect(() => {
+    if (!isPlaying) return;
+    let rafId = 0;
+    const drawLive = () => {
+      const canvas = canvasRef.current;
+      if (canvas) {
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          const liveTime = getPlaybackTime ? getPlaybackTime() : latestTimeRef.current;
+          renderTimelineFrame(
+            ctx,
+            width,
+            height,
+            scenes,
+            liveTime,
+            subtitles,
+            imageCache,
+            narrator,
+            voiceBuffers,
+          );
+        }
+      }
+      rafId = requestAnimationFrame(drawLive);
+    };
+    rafId = requestAnimationFrame(drawLive);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, getPlaybackTime, scenes, width, height, subtitles, narrator, imageCache, voiceBuffers]);
+
+  // Redraw canvas immediately when paused/scrubbing or whenever scene edits, subtitles, or images update
+  useEffect(() => {
+    if (isPlaying) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -147,7 +181,7 @@ export function VideoMonitor({
       narrator,
       voiceBuffers,
     );
-  }, [scenes, width, height, currentTime, subtitles, narrator, imageCache, voiceBuffers, renderTick]);
+  }, [isPlaying, scenes, width, height, currentTime, subtitles, narrator, imageCache, voiceBuffers, renderTick]);
 
   // Compute scene boundary percentages for scrub bar ticks
   const sceneTicks: number[] = [];
