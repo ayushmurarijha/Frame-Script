@@ -18,7 +18,18 @@ import {
   initRenderJob,
   isValidJobId,
   saveJobMasterAudio,
+  startRenderJobSweeper,
 } from './server/ffmpegPipeline.ts';
+import {
+  apiInputGuard,
+  clampInt,
+  createConcurrencyLimiter,
+  createRateLimiter,
+  fetchAllowlistedImage,
+  HttpError,
+  isAllowedHttpsUrl,
+  securityHeaders,
+} from './server/security.ts';
 import { parseUniversalScript, sanitizeSpokenLine } from './src/utils/scriptParser.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -64,6 +75,8 @@ function resolveServerHost(): string {
 
 const PORT = resolveServerPort();
 const HOST = resolveServerHost();
+// `npm start` runs the server with --production so it serves the built app instead of the Vite dev server.
+const IS_PRODUCTION = process.env.NODE_ENV === 'production' || process.argv.includes('--production');
 const WIKI_USER_AGENT = 'FrameScriptStudio/1.0 (https://aistudio.google.com; educational video generator)';
 
 // Lazy server-side Gemini clients so startup never fails or warns if GEMINI_API_KEY is injected later
@@ -124,17 +137,10 @@ function makeProxyUrl(url: string): string {
   return `/api/media/image-proxy?url=${encodeURIComponent(url)}`;
 }
 
+const WIKIMEDIA_HOSTS = ['upload.wikimedia.org', 'commons.wikimedia.org'] as const;
+
 function isAllowedWikimediaUrl(rawUrl: string): boolean {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'https:') return false;
-    return (
-      parsed.hostname === 'upload.wikimedia.org' ||
-      parsed.hostname === 'commons.wikimedia.org'
-    );
-  } catch {
-    return false;
-  }
+  return isAllowedHttpsUrl(rawUrl, WIKIMEDIA_HOSTS);
 }
 
 function stripHtmlTags(raw?: string): string {
@@ -2364,7 +2370,54 @@ const storyboardModelCooldownUntil = new Map<string, { until: number; reason: 'q
 
 async function createApp() {
   const app = express();
-  app.use(express.json({ limit: '50mb' }));
+  app.disable('x-powered-by');
+  // Behind Cloud Run / nginx the client address arrives in X-Forwarded-For; without this every
+  // visitor would share one rate-limit bucket. Set TRUST_PROXY=0 when running without a proxy.
+  const trustProxy = Number(process.env.TRUST_PROXY ?? 1);
+  app.set('trust proxy', Number.isFinite(trustProxy) ? trustProxy : 1);
+  app.use(securityHeaders);
+
+  // Small default body size; only the frame upload endpoint carries base64 JPEG batches.
+  const jsonDefault = express.json({ limit: '2mb' });
+  const jsonFrames = express.json({ limit: '40mb' });
+  app.use((req, res, next) =>
+    (req.path === '/api/render/scene-frames' ? jsonFrames : jsonDefault)(req, res, next),
+  );
+
+  // Abuse protection: per-client rate limits plus a server-wide cap on concurrent expensive work.
+  const aiPerMinute = clampInt(process.env.API_RATE_LIMIT_PER_MIN, 10, 10_000, 90);
+  app.use('/api', createRateLimiter({ windowMs: 60_000, max: aiPerMinute * 12 }));
+  const aiLimiter = createRateLimiter({ windowMs: 60_000, max: aiPerMinute });
+  const aiConcurrency = createConcurrencyLimiter(clampInt(process.env.MAX_CONCURRENT_AI, 1, 64, 16));
+  const renderLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 1_200,
+    message: 'Too many render requests. Please wait a moment.',
+  });
+  const renderConcurrency = createConcurrencyLimiter(
+    clampInt(process.env.MAX_CONCURRENT_ENCODES, 1, 16, 3),
+    'The server is encoding other videos right now. Please retry shortly.',
+  );
+  for (const route of [
+    '/api/storyboard',
+    '/api/tts', // also covers /api/tts/batch (Express prefix match)
+    '/api/script-writer',
+    '/api/ai-art',
+    '/api/youtube-kit',
+    '/api/diagnostics/test-key',
+  ]) {
+    app.use(route, aiLimiter);
+  }
+  for (const route of ['/api/storyboard', '/api/tts', '/api/script-writer', '/api/ai-art', '/api/youtube-kit']) {
+    app.use(route, aiConcurrency);
+  }
+  app.use('/api/render', renderLimiter);
+  app.use('/api/render/encode-scene', renderConcurrency);
+  app.use('/api/render/finalize', renderConcurrency);
+  app.use('/api/celebrity-photos', createRateLimiter({ windowMs: 60_000, max: 240 }));
+  app.use('/api/media/image-proxy', createRateLimiter({ windowMs: 60_000, max: 900 }));
+  app.use(apiInputGuard);
+  startRenderJobSweeper();
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
@@ -3213,29 +3266,21 @@ Rules:
   app.get('/api/media/image-proxy', async (req, res) => {
     try {
       const targetUrl = String(req.query.url ?? '');
-      if (!targetUrl || !isAllowedWikimediaUrl(targetUrl)) {
-        return res.status(400).json({ error: 'Invalid or disallowed image URL.' });
-      }
-
-      const upstream = await fetch(targetUrl, {
+      const image = await fetchAllowlistedImage(targetUrl, {
+        allowedHosts: WIKIMEDIA_HOSTS,
         headers: {
           'User-Agent': WIKI_USER_AGENT,
           Accept: 'image/webp,image/jpeg,image/png,*/*;q=0.8',
         },
       });
-
-      if (!upstream.ok) {
-        return res.status(upstream.status).json({ error: 'Unable to fetch image from Wikimedia.' });
-      }
-
-      const contentType = upstream.headers.get('content-type') || 'image/jpeg';
-      const arrayBuf = await upstream.arrayBuffer();
-
-      res.setHeader('Content-Type', contentType);
+      res.setHeader('Content-Type', image.contentType);
       res.setHeader('Cache-Control', 'public, max-age=86400');
       res.setHeader('Access-Control-Allow-Origin', '*');
-      res.send(Buffer.from(arrayBuf));
+      res.send(image.body);
     } catch (err) {
+      if (err instanceof HttpError) {
+        return res.status(err.status).json({ error: err.message });
+      }
       console.error('Image proxy error:', err);
       res.status(502).json({ error: 'Failed to proxy image.' });
     }
@@ -3982,7 +4027,11 @@ Requirements:
         height?: number;
         fps?: number;
       };
-      const meta = initRenderJob({ width, height, fps });
+      const meta = initRenderJob({
+        width: clampInt(width, 360, 2160, 1920),
+        height: clampInt(height, 360, 2160, 1080),
+        fps: clampInt(fps, 12, 30, 24),
+      });
       res.json({
         jobId: meta.jobId,
         width: meta.width,
@@ -4108,11 +4157,14 @@ Requirements:
     ) => {
       if (req.path.startsWith('/api')) {
         const status = err.status || (err.type === 'entity.too.large' ? 413 : 500);
+        const hideDetails = status >= 500 && IS_PRODUCTION;
         return res.status(status).json({
           error:
             err.type === 'entity.too.large'
               ? 'Request payload is too large. Try splitting into smaller sections.'
-              : err.message || 'Internal server error.',
+              : hideDetails
+                ? 'Internal server error.'
+                : err.message || 'Internal server error.',
         });
       }
       return next(err);
@@ -4123,7 +4175,7 @@ Requirements:
   // Initialize Vite asynchronously so Express binds port 3000 immediately on cold starts
   // without delaying platform readiness checks.
   let viteServer: Awaited<ReturnType<typeof createViteServer>> | null = null;
-  if (process.env.NODE_ENV !== 'production') {
+  if (!IS_PRODUCTION) {
     const disableHmr = process.env.DISABLE_HMR === 'true';
     const viteReadyPromise = createViteServer({
       server: {
@@ -4153,6 +4205,9 @@ Requirements:
     });
   } else {
     const distDir = path.resolve(__dirname, 'dist');
+    if (!fs.existsSync(distDir)) {
+      console.warn('No dist/ folder found. Run "npm run build" before "npm start".');
+    }
     if (fs.existsSync(distDir)) {
       app.use(express.static(distDir));
       app.get('*', (_req, res) => {
