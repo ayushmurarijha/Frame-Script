@@ -13,10 +13,10 @@
     "test": "node --test server/security.test.ts src/utils/projectStorage.test.ts",
     "build:server": "esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/server.mjs",
     "desktop": "npm run build && npm run build:server && electron .",
-    "dist": "npm run build && npm run build:server && electron-builder",
-    "dist:mac": "npm run build && npm run build:server && electron-builder --mac",
-    "dist:win": "npm run build && npm run build:server && electron-builder --win",
-    "dist:linux": "npm run build && npm run build:server && electron-builder --linux"
+    "dist": "npm run build && npm run build:server && electron-builder --publish never",
+    "dist:mac": "npm run build && npm run build:server && electron-builder --mac --publish never",
+    "dist:win": "npm run build && npm run build:server && electron-builder --win --publish never",
+    "dist:linux": "npm run build && npm run build:server && electron-builder --linux --publish never"
   },
   "dependencies": {
     "@ffprobe-installer/ffprobe": "^2.1.2",
@@ -68,18 +68,21 @@
       "target": [
         "dmg"
       ],
-      "category": "public.app-category.video"
+      "category": "public.app-category.video",
+      "icon": "build/icon.png"
     },
     "win": {
       "target": [
         "nsis"
-      ]
+      ],
+      "icon": "build/icon.png"
     },
     "linux": {
       "target": [
         "AppImage"
       ],
-      "category": "AudioVideo"
+      "category": "AudioVideo",
+      "icon": "build/icon.png"
     }
   }
 }
