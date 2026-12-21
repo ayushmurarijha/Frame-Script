@@ -21,11 +21,27 @@ export class StudioAudioController {
     if (!this.ctx) {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx();
+      // Browsers can suspend audio on their own (device change, power saving, background tab).
+      // The playhead follows the audio clock, so a suspended context looked like playback "randomly stopping".
+      this.ctx.onstatechange = () => this.resumeIfPlaying();
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') this.resumeIfPlaying();
+        });
+      }
     }
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume();
     }
     return this.ctx;
+  }
+
+  /** Resumes the audio clock if the browser suspended it while we are meant to be playing. */
+  private resumeIfPlaying() {
+    const state = this.ctx?.state as string | undefined;
+    if (this.isPlayingState && this.ctx && (state === 'suspended' || state === 'interrupted')) {
+      void this.ctx.resume().catch(() => {});
+    }
   }
 
   stop() {

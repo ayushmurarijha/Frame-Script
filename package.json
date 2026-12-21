@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist dist-server release",
     "lint": "tsc --noEmit",
-    "test": "node --test server/security.test.ts src/utils/projectStorage.test.ts",
+    "test": "node --test server/security.test.ts server/photoPicker.test.ts src/utils/projectStorage.test.ts src/utils/storyboardCheck.test.ts",
     "build:server": "esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/server.mjs",
     "desktop": "npm run build && npm run build:server && electron .",
     "dist": "npm run build && npm run build:server && electron-builder --publish never",
