@@ -29,6 +29,7 @@ import {
   isAllowedHttpsUrl,
   securityHeaders,
 } from './server/security.ts';
+import { createDistinctPicker } from './server/photoPicker.ts';
 import { parseUniversalScript, sanitizeSpokenLine } from './src/utils/scriptParser.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -3073,25 +3074,11 @@ Rules:
       }
 
       // Assign distinct high-relevance photo variants (preferring never-before-used URLs across chapters)
-      const mediaUsageCount = new Map<string, number>();
-      const globallyUsedUrls = new Set<string>(
+      const pickDistinct = createDistinctPicker<PhotoCandidate>(
         Array.isArray(excludePhotoUrls)
           ? excludePhotoUrls.filter((u): u is string => typeof u === 'string' && u.length > 0)
           : [],
       );
-      const pickDistinct = (poolKey: string, candidates: PhotoCandidate[]): PhotoCandidate | undefined => {
-        if (candidates.length === 0) return undefined;
-        const fresh = candidates.find((c) => !globallyUsedUrls.has(c.proxyUrl) && !globallyUsedUrls.has(c.url));
-        if (fresh) {
-          globallyUsedUrls.add(fresh.proxyUrl);
-          globallyUsedUrls.add(fresh.url);
-          return fresh;
-        }
-        const topPool = candidates.slice(0, Math.min(candidates.length, 4));
-        const usageIdx = mediaUsageCount.get(poolKey) ?? 0;
-        mediaUsageCount.set(poolKey, usageIdx + 1);
-        return topPool[usageIdx % topPool.length];
-      };
 
       const mergeUniquePhotos = (
         first: PhotoCandidate[],
