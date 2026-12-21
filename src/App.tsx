@@ -1,7 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Download, Film, Loader2, Terminal } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { Download, Film, FolderOpen, Loader2, Save, Terminal } from 'lucide-react';
 import { AudioPanel } from './components/AudioPanel';
 import { DebugLogDrawer } from './components/DebugLogDrawer';
+import {
+  buildProjectFile,
+  loadStoredScenes,
+  parseProjectFile,
+  projectFileName,
+  saveStoredScenes,
+} from './utils/projectStorage';
 import { SceneInspector } from './components/SceneInspector';
 import { ScriptPanel } from './components/ScriptPanel';
 import { SubtitlePanel } from './components/SubtitlePanel';
@@ -125,7 +132,8 @@ export default function App() {
     return merged;
   });
 
-  const [scenes, setScenes] = useState<SceneItem[]>([]);
+  // Restore the last storyboard so a refresh no longer wipes generated scenes and manual edits.
+  const [scenes, setScenes] = useState<SceneItem[]>(() => loadStoredScenes());
   const [selectedSceneId, setSelectedSceneId] = useState<string | null>(null);
   const [youtubeKit, setYoutubeKit] = useState<YouTubeKitResult | null>(null);
   const [debugDrawerOpen, setDebugDrawerOpen] = useState(false);
@@ -240,6 +248,62 @@ export default function App() {
     audio,
     narrator,
   ]);
+
+  // Autosave the storyboard (debounced; voiceover audio is re-generated, not stored)
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      if (!saveStoredScenes(scenes) && scenes.length > 0) {
+        addDebugLog(
+          'Autosave',
+          'Storyboard is too large for browser autosave. Use the Save project button to keep a copy.',
+          'warn',
+        );
+      }
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [scenes, addDebugLog]);
+
+  const projectFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleSaveProject = useCallback(() => {
+    const file = buildProjectFile({ title, script, scenes });
+    const blob = new Blob([JSON.stringify(file, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = projectFileName(title);
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    addDebugLog('Project', `Saved project "${title}" (${scenes.length} scenes).`, 'success');
+  }, [title, script, scenes, addDebugLog]);
+
+  const handleOpenProject = useCallback(
+    async (event: ChangeEvent<HTMLInputElement>) => {
+      const input = event.target;
+      const file = input.files?.[0];
+      input.value = '';
+      if (!file) return;
+      try {
+        if (file.size > 60 * 1024 * 1024) throw new Error('Project file is too large.');
+        const project = parseProjectFile(await file.text());
+        setTitle(project.title);
+        setScript(project.script);
+        setScenes(project.scenes);
+        setSelectedSceneId(project.scenes[0]?.id ?? null);
+        addDebugLog(
+          'Project',
+          `Opened "${project.title}" (${project.scenes.length} scenes). Regenerate voiceover to hear narration.`,
+          'success',
+        );
+      } catch (err) {
+        addDebugLog('Project', err instanceof Error ? err.message : 'Could not open project file.', 'error');
+        window.alert(err instanceof Error ? err.message : 'Could not open project file.');
+      }
+    },
+    [addDebugLog],
+  );
 
   // Initialize & dispose StudioAudioController
   useEffect(() => {
@@ -1580,6 +1644,31 @@ export default function App() {
           >
             <Terminal className="w-4 h-4" />
           </button>
+          <button
+            type="button"
+            onClick={handleSaveProject}
+            aria-label="Save project to a file"
+            title="Save project file"
+            className="p-1.5 rounded-md text-[#8B93A1] hover:text-white hover:bg-white/[0.06] transition-colors"
+          >
+            <Save className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => projectFileInputRef.current?.click()}
+            aria-label="Open a saved project file"
+            title="Open project file"
+            className="p-1.5 rounded-md text-[#8B93A1] hover:text-white hover:bg-white/[0.06] transition-colors"
+          >
+            <FolderOpen className="w-4 h-4" />
+          </button>
+          <input
+            ref={projectFileInputRef}
+            type="file"
+            accept=".json,application/json"
+            className="hidden"
+            onChange={handleOpenProject}
+          />
         </div>
 
         {/* Zone 2: Clean single-line navigation tabs */}

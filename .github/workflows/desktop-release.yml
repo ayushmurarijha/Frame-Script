@@ -1,0 +1,48 @@
+name: Build desktop apps
+
+# Builds installers for macOS, Windows and Linux.
+# Run it from the Actions tab ("Run workflow"), or push a tag like v1.1.0 to also publish a GitHub Release.
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            script: dist:mac
+            artifacts: release/*.dmg
+          - os: windows-latest
+            script: dist:win
+            artifacts: release/*.exe
+          - os: ubuntu-latest
+            script: dist:linux
+            artifacts: release/*.AppImage
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci || npm install
+      - run: npm run ${{ matrix.script }}
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FrameScript-Studio-${{ matrix.os }}
+          path: ${{ matrix.artifacts }}
+          if-no-files-found: error
+      - name: Attach to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.artifacts }}
