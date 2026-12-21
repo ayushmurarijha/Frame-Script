@@ -2,6 +2,24 @@
 
 Turn a script into a narrated video. Paste or generate a script, and FrameScript Studio builds a storyboard (real photos, stat cards, motion scenes or animated stickmen), records an AI voiceover, adds word-by-word subtitles and music, and exports a Full HD MP4.
 
+## Desktop app (download and double-click)
+
+FrameScript Studio also ships as a normal desktop app for macOS, Windows and Linux. It runs the server inside the app, includes FFmpeg for MP4 export, and asks for your Gemini API key the first time you open it (stored encrypted by your operating system).
+
+**Get the installers from GitHub (no setup on your computer):**
+1. Open the repo's **Actions** tab, choose **Build desktop apps**, then **Run workflow**.
+2. When it finishes (about 10 minutes), open the run and download the file for your system from **Artifacts**: a `.dmg` for Mac, an `.exe` installer for Windows, an `.AppImage` for Linux.
+3. Or push a tag such as `v1.1.0`; the installers are then attached to a GitHub Release you can share.
+
+**Or build it on your own computer:**
+```bash
+npm install
+npm run dist:mac      # or dist:win / dist:linux; the installer appears in release/
+npm run desktop       # just open the desktop app without building an installer
+```
+
+The installers are not code-signed, so the first launch shows a warning. On macOS, right-click the app and choose **Open**. On Windows, choose **More info**, then **Run anyway**. The macOS build from GitHub is for Apple silicon Macs; for an Intel Mac, build it on that Mac with `npm run dist:mac`.
+
 ## Run locally
 
 Requires Node.js 22.18 or newer and FFmpeg (for server-side MP4 export).
@@ -26,6 +44,8 @@ npm start                       # serves dist/ with the API
 | `npm run dev` | API server plus Vite dev middleware |
 | `npm run build` | Builds the web app into `dist/` |
 | `npm start` | Runs the server in production mode (needs `npm run build` first) |
+| `npm run desktop` | Builds the web app and opens it in the desktop shell |
+| `npm run dist` | Builds an installer for the current system into `release/` |
 | `npm test` | Unit tests for the server protections and project storage |
 | `npm run lint` | TypeScript type check |
 
@@ -73,6 +93,7 @@ Set in `.env.local` (see `.env.example`):
 server.ts                 Express API (storyboard, TTS, art, YouTube kit, render)
 server/security.ts        Rate limits, input limits, safe image fetch
 server/ffmpegPipeline.ts  Scene-by-scene FFmpeg render jobs
+electron/                 Desktop shell (window, settings, bundled server)
 src/App.tsx               Studio UI and state
 src/engine/               Canvas renderers, subtitles, music, export
 src/utils/                Script parser, API client, project storage, Drive upload

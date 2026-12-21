@@ -8,9 +8,34 @@ import { promisify } from 'util';
 const execFileAsync = promisify(execFile);
 
 const RENDER_ROOT = path.resolve(os.tmpdir(), 'framescript-renders');
-const FFMPEG_BIN = '/usr/bin/ffmpeg';
-const FFPROBE_BIN = '/usr/bin/ffprobe';
+const SYSTEM_FFMPEG_BIN = '/usr/bin/ffmpeg';
+
+/** FFMPEG_PATH lets the desktop app use the FFmpeg binary bundled with it. */
+function resolveFfmpegBin(): string {
+  const custom = process.env.FFMPEG_PATH;
+  if (custom && fs.existsSync(custom)) return custom;
+  return fs.existsSync(SYSTEM_FFMPEG_BIN) ? SYSTEM_FFMPEG_BIN : 'ffmpeg';
+}
+const SYSTEM_FFPROBE_BIN = '/usr/bin/ffprobe';
+
+function resolveFfprobeBin(): string {
+  const custom = process.env.FFPROBE_PATH;
+  if (custom && fs.existsSync(custom)) return custom;
+  return fs.existsSync(SYSTEM_FFPROBE_BIN) ? SYSTEM_FFPROBE_BIN : 'ffprobe';
+}
 const JOB_TTL_MS = 90 * 60 * 1000;
+
+// Resource limits: every value below is enforced server-side because the
+// render endpoints accept untrusted input from the browser.
+export const RENDER_LIMITS = {
+  maxActiveJobs: 4,
+  maxScenes: 5000,
+  maxFramesPerRequest: 240,
+  maxFramesPerScene: 3600,
+  maxFrameBytes: 4 * 1024 * 1024,
+  maxJobFrameBytes: 1536 * 1024 * 1024,
+  maxAudioBytes: 700 * 1024 * 1024,
+} as const;
 
 interface RenderJobMeta {
   jobId: string;
@@ -24,6 +49,7 @@ interface RenderJobMeta {
   encodedScenes: Set<number>;
   segmentDurations: Map<number, number>;
   outputMp4Path: string | null;
+  frameBytesWritten: number;
 }
 
 const activeJobs = new Map<string, RenderJobMeta>();
@@ -47,6 +73,17 @@ function resolveInsideJob(jobDir: string, ...segments: string[]): string {
   return resolved;
 }
 
+/** Removes finished/abandoned jobs on a timer, not only when a new job starts. */
+export function startRenderJobSweeper(intervalMs = 5 * 60 * 1000): () => void {
+  const timer = setInterval(sweepExpiredRenderJobs, intervalMs);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
+export function isJpeg(buf: Buffer): boolean {
+  return buf.length > 4 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+}
+
 export function sweepExpiredRenderJobs() {
   const now = Date.now();
   for (const [jobId, meta] of activeJobs.entries()) {
@@ -63,7 +100,7 @@ export function sweepExpiredRenderJobs() {
 
 export async function checkFfmpegStatus(): Promise<{ available: boolean; version: string }> {
   try {
-    const bin = fs.existsSync(FFMPEG_BIN) ? FFMPEG_BIN : 'ffmpeg';
+    const bin = resolveFfmpegBin();
     const { stdout } = await execFileAsync(bin, ['-version'], {
       timeout: 4000,
     });
@@ -80,6 +117,9 @@ export function initRenderJob(params: {
   fps?: number;
 }): RenderJobMeta {
   sweepExpiredRenderJobs();
+  if (activeJobs.size >= RENDER_LIMITS.maxActiveJobs) {
+    throw new Error('The server is already rendering the maximum number of videos. Please retry in a few minutes.');
+  }
   ensureRenderRoot();
 
   const safeW = Math.max(360, Math.min(2160, Math.round(params.width / 2) * 2));
@@ -103,6 +143,7 @@ export function initRenderJob(params: {
     encodedScenes: new Set<number>(),
     segmentDurations: new Map<number, number>(),
     outputMp4Path: null,
+    frameBytesWritten: 0,
   };
   activeJobs.set(jobId, meta);
   return meta;
@@ -118,11 +159,21 @@ export function appendSceneFrames(params: {
   if (!isValidJobId(jobId)) throw new Error('Invalid render job ID.');
   const meta = activeJobs.get(jobId);
   if (!meta) throw new Error('Render job not found or expired.');
-  if (!Number.isInteger(sceneIndex) || sceneIndex < 0 || sceneIndex > 5000) {
+  if (!Number.isInteger(sceneIndex) || sceneIndex < 0 || sceneIndex > RENDER_LIMITS.maxScenes) {
     throw new Error('Invalid scene index.');
   }
   if (!Array.isArray(framesDataUrls) || framesDataUrls.length === 0) {
     throw new Error('No video frames provided.');
+  }
+  if (framesDataUrls.length > RENDER_LIMITS.maxFramesPerRequest) {
+    throw new Error(`Too many frames in one request (max ${RENDER_LIMITS.maxFramesPerRequest}).`);
+  }
+  if (
+    !Number.isInteger(startFrameIndex) ||
+    startFrameIndex < 0 ||
+    startFrameIndex + framesDataUrls.length > RENDER_LIMITS.maxFramesPerScene
+  ) {
+    throw new Error('Invalid frame index range.');
   }
 
   meta.expiresAt = Date.now() + JOB_TTL_MS;
@@ -138,6 +189,12 @@ export function appendSceneFrames(params: {
     const commaIdx = raw.indexOf(',');
     const base64 = commaIdx >= 0 ? raw.slice(commaIdx + 1) : raw;
     const buf = Buffer.from(base64, 'base64');
+    if (!isJpeg(buf)) throw new Error('Frame is not a valid JPEG image.');
+    if (buf.length > RENDER_LIMITS.maxFrameBytes) throw new Error('Frame image is too large.');
+    if (meta.frameBytesWritten + buf.length > RENDER_LIMITS.maxJobFrameBytes) {
+      throw new Error('Render job exceeded its temporary storage limit.');
+    }
+    meta.frameBytesWritten += buf.length;
     const frameNum = startFrameIndex + i;
     const frameFile = resolveInsideJob(sceneDir, `frame_${String(frameNum).padStart(5, '0')}.jpg`);
     fs.writeFileSync(frameFile, buf);
@@ -155,7 +212,7 @@ export async function encodeSceneSegment(params: {
   if (!isValidJobId(jobId)) throw new Error('Invalid render job ID.');
   const meta = activeJobs.get(jobId);
   if (!meta) throw new Error('Render job not found or expired.');
-  if (!Number.isInteger(sceneIndex) || sceneIndex < 0 || sceneIndex > 5000) {
+  if (!Number.isInteger(sceneIndex) || sceneIndex < 0 || sceneIndex > RENDER_LIMITS.maxScenes) {
     throw new Error('Invalid scene index.');
   }
 
@@ -163,7 +220,7 @@ export async function encodeSceneSegment(params: {
   const segmentPath = resolveInsideJob(meta.jobDir, `scene_${String(sceneIndex).padStart(4, '0')}.mp4`);
   const framePattern = resolveInsideJob(sceneDir, 'frame_%05d.jpg');
 
-  const bin = fs.existsSync(FFMPEG_BIN) ? FFMPEG_BIN : 'ffmpeg';
+  const bin = resolveFfmpegBin();
   try {
     await execFileAsync(
       bin,
@@ -203,6 +260,7 @@ export async function encodeSceneSegment(params: {
     );
   } finally {
     // Always purge raw JPEG frames immediately to keep disk & RAM usage minimal across 40+ scenes
+    meta.frameBytesWritten = 0;
     try {
       fs.rmSync(sceneDir, { recursive: true, force: true });
     } catch {
@@ -212,7 +270,7 @@ export async function encodeSceneSegment(params: {
 
   meta.encodedScenes.add(sceneIndex);
   try {
-    const probeBin = fs.existsSync(FFPROBE_BIN) ? FFPROBE_BIN : 'ffprobe';
+    const probeBin = resolveFfprobeBin();
     const { stdout } = await execFileAsync(
       probeBin,
       [
@@ -254,6 +312,14 @@ export function saveJobMasterAudio(
   }
 
   const audioPath = resolveInsideJob(meta.jobDir, 'master.wav');
+  const writeEnd = (typeof offsetByte === 'number' && Number.isInteger(offsetByte) && offsetByte >= 0
+    ? offsetByte
+    : append && fs.existsSync(audioPath)
+      ? fs.statSync(audioPath).size
+      : 0) + wavBuffer.length;
+  if (writeEnd > RENDER_LIMITS.maxAudioBytes) {
+    throw new Error('Master audio track exceeds the maximum supported size.');
+  }
   if (typeof offsetByte === 'number' && Number.isInteger(offsetByte) && offsetByte >= 0 && fs.existsSync(audioPath)) {
     const fd = fs.openSync(audioPath, 'r+');
     try {
@@ -280,7 +346,7 @@ export async function finalizeRenderJob(params: {
   if (!isValidJobId(jobId)) throw new Error('Invalid render job ID.');
   const meta = activeJobs.get(jobId);
   if (!meta) throw new Error('Render job not found or expired.');
-  if (!Number.isInteger(sceneCount) || sceneCount < 1) {
+  if (!Number.isInteger(sceneCount) || sceneCount < 1 || sceneCount > RENDER_LIMITS.maxScenes + 1) {
     throw new Error('At least one rendered scene is required.');
   }
 
@@ -300,7 +366,7 @@ export async function finalizeRenderJob(params: {
   fs.writeFileSync(concatPath, concatLines.join('\n'), 'utf-8');
 
   const outputPath = resolveInsideJob(meta.jobDir, 'final.mp4');
-  const bin = fs.existsSync(FFMPEG_BIN) ? FFMPEG_BIN : 'ffmpeg';
+  const bin = resolveFfmpegBin();
 
   const args = ['-y', '-fflags', '+genpts', '-f', 'concat', '-safe', '0', '-i', concatPath];
   if (meta.audioPath && fs.existsSync(meta.audioPath)) {

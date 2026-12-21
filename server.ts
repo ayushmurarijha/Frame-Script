@@ -6,7 +6,6 @@ import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, type LiveServerMessage, Modality, ThinkingLevel, Type } from '@google/genai';
-import { createServer as createViteServer } from 'vite';
 import { tightenInternalPcmGaps } from './server/audioPostProcess.ts';
 import {
   appendSceneFrames,
@@ -4177,7 +4176,8 @@ Requirements:
   let viteServer: Awaited<ReturnType<typeof createViteServer>> | null = null;
   if (!IS_PRODUCTION) {
     const disableHmr = process.env.DISABLE_HMR === 'true';
-    const viteReadyPromise = createViteServer({
+    // Loaded only in development so the packaged desktop app does not need Vite installed.
+    const viteReadyPromise = import('vite').then(({ createServer: createViteServer }) => createViteServer({
       server: {
         middlewareMode: true,
         hmr: !disableHmr,
@@ -4185,7 +4185,7 @@ Requirements:
         watch: disableHmr ? null : {},
       },
       appType: 'spa',
-    }).then((server) => {
+    })).then((server) => {
       viteServer = server;
       return server;
     });
@@ -4204,7 +4204,10 @@ Requirements:
         .catch(next);
     });
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
+    // FRAMESCRIPT_DIST lets the desktop app point at its bundled web build.
+    const distDir = process.env.FRAMESCRIPT_DIST
+      ? path.resolve(process.env.FRAMESCRIPT_DIST)
+      : path.resolve(__dirname, 'dist');
     if (!fs.existsSync(distDir)) {
       console.warn('No dist/ folder found. Run "npm run build" before "npm start".');
     }
