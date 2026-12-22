@@ -1,0 +1,6 @@
+{
+  "summary":  "Implementation plan for upgrading FrameScript Studio's visual selection pipeline (strict entity-to-visual routing, multi-stage photo relevance reranking, global zero-duplicate photo filtering, animated stickman fallback for abstract lines, and deterministic pre-export media readiness so every selected visual renders accurately in preview and final MP4).",
+  "updatedAt":  "2026-12-16T18:15:47.879112252Z",
+  "requestFeedback":  true,
+  "userFacing":  true
+}

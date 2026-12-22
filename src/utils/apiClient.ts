@@ -1,12 +1,15 @@
 export class ApiResponseError extends Error {
   status: number;
   isTransientGateway: boolean;
+  /** Seconds the server asked us to wait (rate limit / busy responses). */
+  retryAfterSeconds?: number;
 
-  constructor(message: string, status: number, isTransientGateway = false) {
+  constructor(message: string, status: number, isTransientGateway = false, retryAfterSeconds?: number) {
     super(message);
     this.name = 'ApiResponseError';
     this.status = status;
     this.isTransientGateway = isTransientGateway;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -48,6 +51,20 @@ export async function parseJsonResponse<T>(resp: Response): Promise<T> {
       resp.status,
       true,
     );
+  }
+
+  // The server answers 429 (rate limit) and 503 (busy) with a wait time; surface it so callers retry.
+  if (resp.status === 429 || resp.status === 503) {
+    let wait: number | undefined;
+    let message = 'The server is busy. Retrying shortly.';
+    try {
+      const body = JSON.parse(trimmed) as { error?: string; retryAfterSeconds?: number };
+      if (typeof body.retryAfterSeconds === 'number') wait = body.retryAfterSeconds;
+      if (body.error) message = body.error;
+    } catch {
+      /* keep defaults */
+    }
+    throw new ApiResponseError(message, resp.status, true, wait ?? (Number(resp.headers.get('retry-after')) || 5));
   }
 
   try {
