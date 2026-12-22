@@ -1,3 +1,4 @@
+import { splitCalloutParts } from './metricText';
 import type { CinematicMood } from '../types/video';
 
 export interface CinematicGradeProfile {
@@ -531,8 +532,11 @@ export function drawCinematicCallout(
   const ease = 1 - Math.pow(1 - enterT, 3);
   const slideX = (1 - ease) * 20 * resScale;
 
-  // Split "1996 · JAMNAGAR" or "36 MONTHS" into primary value + optional kicker
-  const parts = clean.split(/\s*[·|—-]\s*/).filter(Boolean);
+  // Split "1996 · JAMNAGAR" or "36 MONTHS" into primary value + optional kicker.
+  // A bare hyphen is NOT a separator (it is a minus sign or a range dash inside "(-8%)" or
+  // "1996-2005"); only a spaced hyphen/en dash, an em dash, "·" or "|" splits the label.
+  // Anything inside parentheses always stays attached to the primary value.
+  const parts = splitCalloutParts(clean);
   const primary = parts[0] || clean;
   const secondary = parts.length > 1 ? parts.slice(1).join(' · ') : '';
 

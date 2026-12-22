@@ -489,6 +489,20 @@ function computeBrollRelevanceScore(params: {
     score -= 48;
   }
 
+  // Penalize archival / black-and-white / pre-2000 photos unless the query asked for history.
+  // Without this, a modern topic like "IPL teams combined value" could pull a 1930s cricket photo.
+  const wantsArchival = /vintage|historic|history|archiv|retro|black and white|monochrome|b&w|\b(?:18|19)\d\d\b/.test(
+    queryLower,
+  );
+  if (
+    !wantsArchival &&
+    /\b(black and white|black-and-white|monochrome|b&w|sepia|vintage|historic photograph|archive photo|(?:18|19)\d\d)\b/.test(
+      ownMetadata,
+    )
+  ) {
+    score -= 44;
+  }
+
   // Penalize random executive/politician headshots when searching for a place, object, or environment B-roll
   const wantsPeopleScene = /crowd|fans|audience|team|players|workers|protest|speech|keynote|summit|meeting|engineers|students|politician|leader|president|minister/.test(
     queryLower,
@@ -4008,21 +4022,24 @@ Requirements:
   // 10. Memory-Safe Server FFmpeg Scene-by-Scene MP4 Render Pipeline
   app.post('/api/render/init', (req, res) => {
     try {
-      const { width = 1920, height = 1080, fps = 24 } = req.body as {
+      const { width = 1920, height = 1080, fps = 24, quality } = req.body as {
         width?: number;
         height?: number;
         fps?: number;
+        quality?: string;
       };
       const meta = initRenderJob({
-        width: clampInt(width, 360, 2160, 1920),
-        height: clampInt(height, 360, 2160, 1080),
-        fps: clampInt(fps, 12, 30, 24),
+        width: clampInt(width, 360, 3840, 1920),
+        height: clampInt(height, 360, 3840, 1080),
+        fps: clampInt(fps, 12, 60, 24),
+        quality,
       });
       res.json({
         jobId: meta.jobId,
         width: meta.width,
         height: meta.height,
         fps: meta.fps,
+        quality: meta.quality,
       });
     } catch (err) {
       res.status(500).json({

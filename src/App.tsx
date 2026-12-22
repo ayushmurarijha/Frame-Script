@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } f
 import { Download, Film, FolderOpen, Loader2, Save, Terminal } from 'lucide-react';
 import { AudioPanel } from './components/AudioPanel';
 import { DebugLogDrawer } from './components/DebugLogDrawer';
+import { ExportSettingsMenu } from './components/ExportSettingsMenu';
 import { checkStoryboardCoverage, scenesMissingVoice } from './utils/storyboardCheck';
 import {
   buildProjectFile,
@@ -45,11 +46,20 @@ import {
   splitScriptIntoChapters,
 } from './utils/apiClient';
 import { parseUniversalScript } from './utils/scriptParser';
+import {
+  DEFAULT_EXPORT_FPS,
+  DEFAULT_EXPORT_QUALITY,
+  isExportQuality,
+  isExportResolution,
+  normalizeExportFps,
+} from './utils/exportQuality';
 import { assignSfxToScenes, chapterForWordIndex } from './utils/quoteMarkup';
 import type {
   AspectRatio,
   AudioSettings,
   DebugLogEntry,
+  ExportFps,
+  ExportQuality,
   ExportResolution,
   MusicMood,
   NarratorAvatarSettings,
@@ -76,6 +86,8 @@ interface StoredPrefs {
   visualStylePreset?: VisualStylePresetId;
   customStylePrompt?: string;
   exportResolution?: ExportResolution;
+  exportFps?: ExportFps;
+  exportQuality?: ExportQuality;
   subtitles?: SubtitleSettings;
   audio?: Partial<AudioSettings>;
   narrator?: Partial<NarratorAvatarSettings>;
@@ -112,7 +124,13 @@ export default function App() {
     initialPrefs.customStylePrompt || '',
   );
   const [exportResolution, setExportResolution] = useState<ExportResolution>(
-    initialPrefs.exportResolution || '1080p',
+    isExportResolution(initialPrefs.exportResolution) ? initialPrefs.exportResolution : '1080p',
+  );
+  const [exportFps, setExportFps] = useState<ExportFps>(
+    initialPrefs.exportFps ? normalizeExportFps(initialPrefs.exportFps) : DEFAULT_EXPORT_FPS,
+  );
+  const [exportQuality, setExportQuality] = useState<ExportQuality>(
+    isExportQuality(initialPrefs.exportQuality) ? initialPrefs.exportQuality : DEFAULT_EXPORT_QUALITY,
   );
   const [subtitles, setSubtitles] = useState<SubtitleSettings>({
     ...DEFAULT_SUBTITLE_SETTINGS,
@@ -212,6 +230,8 @@ export default function App() {
         visualStylePreset,
         customStylePrompt,
         exportResolution,
+        exportFps,
+        exportQuality,
         subtitles,
         audio: {
           voicePersonaId: audio.voicePersonaId,
@@ -246,6 +266,8 @@ export default function App() {
     visualStylePreset,
     customStylePrompt,
     exportResolution,
+    exportFps,
+    exportQuality,
     subtitles,
     audio,
     narrator,
@@ -1450,6 +1472,8 @@ export default function App() {
           scenes: exportScenes,
           aspectRatio,
           resolution: exportResolution,
+          fps: exportFps,
+          quality: exportQuality,
           subtitles,
           audioSettings: audio,
           narrator,
@@ -1477,6 +1501,7 @@ export default function App() {
           scenes: exportScenes,
           aspectRatio,
           resolution: exportResolution,
+          quality: exportQuality,
           subtitles,
           audioSettings: audio,
           narrator,
@@ -1752,18 +1777,19 @@ export default function App() {
           })}
         </nav>
 
-        {/* Zone 3: Resolution toggle + primary CTA */}
+        {/* Zone 3: Export quality settings + primary CTA */}
         <div className="flex items-center gap-2 shrink-0">
           {scenes.length > 0 && (
-            <button
-              type="button"
-              onClick={() => setExportResolution((r) => (r === '1080p' ? '720p' : '1080p'))}
+            <ExportSettingsMenu
+              aspectRatio={aspectRatio}
+              resolution={exportResolution}
+              fps={exportFps}
+              quality={exportQuality}
               disabled={isExporting}
-              title="Toggle MP4 export resolution"
-              className="hidden sm:inline-flex items-center px-2.5 py-2 rounded-md border border-white/[0.1] bg-[#181C24] hover:border-white/[0.25] text-[11px] font-mono text-[#D1D5DB] hover:text-white transition-colors"
-            >
-              {exportResolution.toUpperCase()}
-            </button>
+              onResolutionChange={setExportResolution}
+              onFpsChange={setExportFps}
+              onQualityChange={setExportQuality}
+            />
           )}
           {scenes.length > 0 ? (
             <button
