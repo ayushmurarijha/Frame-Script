@@ -8,6 +8,7 @@ import type {
 } from '../types/video';
 import { quantizeScenesForFps } from './ffmpegExporter';
 import { scheduleTransitionSfx } from './musicComposer';
+import { scheduleSceneCueSfx } from './cueSfx';
 import { buildTimedSubtitleCues } from './subtitleRenderer';
 import { computeFallbackWordTimings } from './subtitleSync';
 import { getCanvasDimensions, renderTimelineFrame } from './videoCanvasRenderer';
@@ -189,6 +190,9 @@ export async function exportProjectToVideo(params: {
         scene.transition || 'crossfade',
         audioSettings.sfxVolume ?? 0.45,
       );
+    }
+    if (scene.sfxCues?.length && audioSettings.sfxEnabled !== false) {
+      scheduleSceneCueSfx(audioCtx, dest, when, scene.sfxCues, audioSettings.sfxVolume ?? 0.45);
     }
     const buf = voiceBuffers.get(scene.id);
     if (buf) {

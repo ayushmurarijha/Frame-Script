@@ -8,6 +8,7 @@ import type {
 } from '../types/video';
 import { parseJsonResponse } from '../utils/apiClient';
 import { encodeAudioBufferToWavBytes, scheduleTransitionSfx } from './musicComposer';
+import { scheduleSceneCueSfx } from './cueSfx';
 import { getCanvasDimensions, renderTimelineFrame } from './videoCanvasRenderer';
 import type { ExportResult } from './videoExporter';
 
@@ -120,6 +121,10 @@ async function renderMasterMixWavBytes(params: {
         scene.transition || 'crossfade',
         audioSettings.sfxVolume ?? 0.45,
       );
+    }
+
+    if (scene.sfxCues?.length && audioSettings.sfxEnabled !== false) {
+      scheduleSceneCueSfx(offline, offline.destination, cursor, scene.sfxCues, audioSettings.sfxVolume ?? 0.45);
     }
 
     const buf = voiceBuffers.get(scene.id);

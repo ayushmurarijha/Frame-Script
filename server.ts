@@ -2453,7 +2453,7 @@ async function createApp() {
       }
 
       // Defense-in-depth: strip any visual/stage directions even if caller skipped client parser
-      const serverParsed = parseUniversalScript(script);
+      const serverParsed = parseUniversalScript(script, { quoteMarkup: false });
       const effectiveScript =
         serverParsed.spokenScript.trim().length >= 10 ? serverParsed.spokenScript : script.trim();
       const mergedParsedCues = Array.from(

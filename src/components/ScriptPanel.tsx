@@ -385,9 +385,23 @@ export function ScriptPanel({
           rows={8}
           value={script}
           onChange={(e) => onChangeScript(e.target.value)}
-          placeholder="Paste paragraphs or a formatted screenplay (EXT., INT., NARRATOR (V.O.), [SFX]) — supports short reels up to 30-minute documentaries (~4,600 words)."
+          placeholder={`Paste a script, or mark it up:\n'Narration the voice will read.'\n"Visual hint: what the scene should show"\n'''sound effect: whoosh'''\n\nPlain paragraphs and screenplays (EXT., INT., NARRATOR (V.O.), [SFX]) also work, up to ~30 minutes.`}
           className="w-full px-3.5 py-3 text-sm leading-relaxed bg-[#0E1013] border border-white/[0.1] rounded-md text-[#F1F3F5] placeholder:text-[#6B7280] focus:outline-none focus:border-[#E85D2A] transition-colors resize-y"
         />
+
+        <div className="mt-1.5 text-[11px] text-[#8B93A1] leading-relaxed">
+          Optional markup:{' '}
+          <code className="text-[#E5E7EB]">{"'narration'"}</code> ·{' '}
+          <code className="text-[#E5E7EB]">{'"visual hint"'}</code> ·{' '}
+          <code className="text-[#E5E7EB]">{"'''sound effect'''"}</code>
+        </div>
+
+        {metrics.isQuoteMarkup && (
+          <div className="mt-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-[11px] text-emerald-200">
+            Quote markup detected: <strong>{metrics.narrationLineCount}</strong> narration lines ·{' '}
+            <strong>{metrics.visualCues.length}</strong> visual hints · <strong>{metrics.sfxCount}</strong> sound effects
+          </div>
+        )}
 
         {estimatedMinutes > MAX_RECOMMENDED_VIDEO_MINUTES && (
           <div className="mt-1.5 text-[11px] text-amber-300/90">
@@ -396,7 +410,7 @@ export function ScriptPanel({
         )}
 
         {/* Live Screenplay Cue Telemetry */}
-        {metrics.strippedCueCount > 0 && (
+        {metrics.strippedCueCount > 0 && !metrics.isQuoteMarkup && (
           <div className="mt-2 rounded-md border border-white/[0.08] bg-[#101318] px-3 py-2 text-[11px] text-[#9CA3AF]">
             <div className="flex items-center justify-between gap-2">
               <span>

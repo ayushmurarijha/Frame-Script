@@ -98,3 +98,25 @@ src/App.tsx               Studio UI and state
 src/engine/               Canvas renderers, subtitles, music, export
 src/utils/                Script parser, API client, project storage, Drive upload
 ```
+
+## Marking up a script with quotes
+
+Make it obvious to the app what each line is:
+
+| Markup | Meaning |
+| --- | --- |
+| `'single quotes'` | Narration: read aloud by the voiceover |
+| `"double quotes"` | Visual hint: what the scene should show |
+| `'''triple quotes'''` | Sound effect: played at the start of the scene |
+
+```
+"Red dusty planet seen from orbit"
+'''whoosh'''
+'Mars is cold, far away, and it cost less than a movie.'
+```
+
+- Hints and effects attach to the narration line that **follows** them.
+- Text outside quotes is ignored, so you can leave private notes.
+- Apostrophes inside narration (it's, dogs') are fine.
+- Markup mode turns on when most lines are quoted. Otherwise the normal script and screenplay parser is used.
+- Effects are synthesized (whoosh, impact, thunder, ding, click, knock, applause, camera, typing, cash, wind, heartbeat, tick, scratch, buzzer, drumroll, footsteps, siren). They are approximations, not recorded samples. Edit them per scene in the Scene panel.
