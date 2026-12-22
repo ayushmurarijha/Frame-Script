@@ -538,6 +538,27 @@ export function SceneInspector({
         </div>
 
         <div>
+          <label htmlFor="scene-sfx" className="block text-[11px] text-[#9CA3AF] mb-1">
+            Sound effects at scene start (comma separated, e.g. whoosh, ding)
+          </label>
+          <input
+            id="scene-sfx"
+            key={scene.id}
+            type="text"
+            defaultValue={(scene.sfxCues ?? []).join(', ')}
+            onBlur={(e) => {
+              const cues = e.target.value
+                .split(',')
+                .map((c) => c.trim())
+                .filter(Boolean)
+                .slice(0, 6);
+              onUpdateScene(scene.id, (prev) => ({ ...prev, sfxCues: cues.length > 0 ? cues : undefined }));
+            }}
+            className="w-full px-2 py-1.5 text-xs bg-[#0E1013] border border-white/[0.1] rounded-md text-[#F1F3F5] focus:outline-none focus:border-[#E85D2A]"
+          />
+        </div>
+
+        <div>
           <label htmlFor="callout-stat" className="block text-[11px] text-[#9CA3AF] mb-1">
             Stat / Year Overlay (optional, e.g. 1996 · JAMNAGAR)
           </label>

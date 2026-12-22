@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } f
 import { Download, Film, FolderOpen, Loader2, Save, Terminal } from 'lucide-react';
 import { AudioPanel } from './components/AudioPanel';
 import { DebugLogDrawer } from './components/DebugLogDrawer';
+import { checkStoryboardCoverage, scenesMissingVoice } from './utils/storyboardCheck';
 import {
   buildProjectFile,
   loadStoredScenes,
@@ -44,6 +45,7 @@ import {
   splitScriptIntoChapters,
 } from './utils/apiClient';
 import { parseUniversalScript } from './utils/scriptParser';
+import { assignSfxToScenes, chapterForWordIndex } from './utils/quoteMarkup';
 import type {
   AspectRatio,
   AudioSettings,
@@ -711,7 +713,7 @@ export default function App() {
               firstWaveErr.isTransientGateway &&
               !signal?.aborted
             ) {
-              await new Promise((r) => setTimeout(r, 2000));
+              await new Promise((r) => setTimeout(r, Math.max(2000, (firstWaveErr.retryAfterSeconds ?? 0) * 1000)));
               ({ resp, data } = await fetchBatchWave());
             } else {
               throw firstWaveErr;
@@ -880,6 +882,14 @@ export default function App() {
     }
 
     const chapters = splitScriptIntoChapters(parsed.spokenScript, 320);
+    const chapterWordCounts = chapters.map((c) => c.split(/\s+/).filter(Boolean).length);
+    if (parsed.isQuoteMarkup) {
+      addDebugLog(
+        'Script Parser',
+        `Quote markup: ${parsed.narrationLineCount ?? 0} narration lines, ${parsed.visualCues.length} visual hints, ${parsed.sfxCues?.length ?? 0} sound effects.`,
+        'success',
+      );
+    }
     addDebugLog(
       'Storyboard',
       `Directing ${chapters.length} script chapter(s) · Style: ${visualStylePreset} · Ratio: ${aspectRatio}.`,
@@ -913,9 +923,17 @@ export default function App() {
         }
 
         // Distribute screenplay stage cues proportionally to each chapter so 30-min scripts stay aligned
-        const cuesPerChapter = Math.max(12, Math.ceil(parsed.visualCues.length / Math.max(1, chapters.length)));
-        const cueStart = chIdx * cuesPerChapter;
-        const chapterCues = parsed.visualCues.slice(cueStart, cueStart + cuesPerChapter);
+        let chapterCues: string[];
+        if (parsed.isQuoteMarkup && parsed.visualCueAnchors) {
+          // Quote markup knows exactly where each "visual hint" sits in the narration.
+          chapterCues = parsed.visualCues.filter(
+            (_, i) => chapterForWordIndex(chapterWordCounts, parsed.visualCueAnchors![i]) === chIdx,
+          );
+        } else {
+          const cuesPerChapter = Math.max(12, Math.ceil(parsed.visualCues.length / Math.max(1, chapters.length)));
+          const cueStart = chIdx * cuesPerChapter;
+          chapterCues = parsed.visualCues.slice(cueStart, cueStart + cuesPerChapter);
+        }
 
         const requestChapter = async (): Promise<StoryboardApiResponse & { error?: string }> => {
           const resp = await fetch('/api/storyboard', {
@@ -960,7 +978,10 @@ export default function App() {
             if (!canRetry) {
               throw attemptErr;
             }
-            const waitMs = transientRetryDelaysMs[attemptIdx];
+            const waitMs = Math.max(
+              transientRetryDelaysMs[attemptIdx],
+              ((attemptErr as ApiResponseError).retryAfterSeconds ?? 0) * 1000,
+            );
             setGenerationStep(
               chapters.length > 1
                 ? `Busy — retrying chapter ${chIdx + 1} of ${chapters.length} (${attemptIdx + 2}/${transientRetryDelaysMs.length + 1})...`
@@ -1035,6 +1056,16 @@ export default function App() {
       );
 
       if (resolvedTitle) setTitle(resolvedTitle);
+
+      if (parsed.isQuoteMarkup && parsed.sfxCues && parsed.sfxCues.length > 0) {
+        const spokenWordCount = parsed.spokenScript.split(/\s+/).filter(Boolean).length;
+        const sfxMap = assignSfxToScenes(allNewScenes, parsed.sfxCues, spokenWordCount);
+        allNewScenes.forEach((sc) => {
+          const cues = sfxMap.get(sc.id);
+          if (cues && cues.length > 0) sc.sfxCues = cues;
+        });
+        setScenes([...allNewScenes]);
+      }
       const activeStyle =
         audio.voiceStyle.trim() || resolvedSuggestedVoiceStyle || VOICE_PERSONAS[0].style;
       const activeMood = (audio.musicMood || resolvedSuggestedMusicMood || 'desi-beat') as MusicMood;
@@ -1044,6 +1075,23 @@ export default function App() {
         trimDeadAir: audio.trimDeadAir !== false,
         signal: controller.signal,
       });
+
+      // Visible checks: long scripts used to finish "successfully" with missing scenes or silent scenes.
+      if (!controller.signal.aborted) {
+        const coverage = checkStoryboardCoverage(parsed.spokenScript, allNewScenes);
+        const silent = scenesMissingVoice(allNewScenes, (id) => voiceBuffersRef.current.has(id));
+        const notes: string[] = [];
+        if (coverage.warning) notes.push(coverage.warning);
+        if (silent.length > 0) {
+          notes.push(
+            `${silent.length} of ${allNewScenes.length} scenes have no voiceover yet. Use "Generate Missing Voices" before exporting.`,
+          );
+        }
+        if (notes.length > 0) {
+          addDebugLog('Storyboard', notes.join(' '), 'warn');
+          setGenerationError((prev) => (prev ? `${prev} ${notes.join(' ')}` : notes.join(' ')));
+        }
+      }
 
       if (!controller.signal.aborted && !customMusicBufferRef.current && activeMood !== 'none') {
         setGenerationStep('Composing background soundtrack...');

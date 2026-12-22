@@ -1,5 +1,6 @@
 import type { AudioSettings, SceneItem } from '../types/video';
 import { scheduleTransitionSfx } from './musicComposer';
+import { scheduleSceneCueSfx } from './cueSfx';
 
 interface ActiveVoiceNode {
   source: AudioBufferSourceNode;
@@ -171,6 +172,21 @@ export class StudioAudioController {
           masterGain,
           sfxTime,
           scene.transition || 'crossfade',
+          audioSettings.sfxVolume ?? 0.45,
+        );
+      }
+
+      // Script-defined '''sound effects''' for this scene
+      if (
+        scene.sfxCues?.length &&
+        audioSettings.sfxEnabled !== false &&
+        sceneStart >= clampedOffset
+      ) {
+        scheduleSceneCueSfx(
+          ctx,
+          masterGain,
+          now + (sceneStart - clampedOffset),
+          scene.sfxCues,
           audioSettings.sfxVolume ?? 0.45,
         );
       }

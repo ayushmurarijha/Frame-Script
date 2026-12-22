@@ -1,10 +1,17 @@
 import type { AspectRatio } from '../types/video';
+import { parseQuoteMarkupIfPresent, type QuoteSfxCue } from './quoteMarkup.ts';
 
 export interface ParsedScriptResult {
   spokenScript: string;
   visualCues: string[];
   isScreenplay: boolean;
   strippedCueCount: number;
+  /** True when the script used 'narration' / "visual hint" / '''sound effect''' quote markup. */
+  isQuoteMarkup?: boolean;
+  narrationLineCount?: number;
+  sfxCues?: QuoteSfxCue[];
+  /** Narration-word position of each visual cue (same order as visualCues), quote markup only. */
+  visualCueAnchors?: number[];
 }
 
 export const MAX_RECOMMENDED_VIDEO_MINUTES = 30;
@@ -18,6 +25,9 @@ export interface ScriptMetrics {
   isScreenplay: boolean;
   visualCues: string[];
   strippedCueCount: number;
+  isQuoteMarkup: boolean;
+  narrationLineCount: number;
+  sfxCount: number;
 }
 
 const SLUGLINE_RE = /^(?:INT\.|EXT\.|INT\.\/EXT\.|I\/E\b|SCENE\s+\d+\b|ACT\s+[IVX0-9]+\b|PART\s+\d+\b)/i;
@@ -233,10 +243,29 @@ export function sanitizeSpokenLine(raw: string): string {
  * NARRATOR (V.O.), FADE TO BLACK, [SFX], parenthetical visual cues) from spoken audio while
  * extracting them into visualCues for scene generation.
  */
-export function parseUniversalScript(rawScript: string): ParsedScriptResult {
+export function parseUniversalScript(
+  rawScript: string,
+  options: { quoteMarkup?: boolean } = {},
+): ParsedScriptResult {
   const normalized = (rawScript || '').replace(/\r\n/g, '\n').trim();
   if (!normalized) {
     return { spokenScript: '', visualCues: [], isScreenplay: false, strippedCueCount: 0 };
+  }
+
+  if (options.quoteMarkup !== false) {
+    const qm = parseQuoteMarkupIfPresent(normalized);
+    if (qm) {
+      return {
+        spokenScript: qm.spokenScript,
+        visualCues: qm.visualCues,
+        isScreenplay: false,
+        strippedCueCount: qm.visualCues.length + qm.sfxCues.length,
+        isQuoteMarkup: true,
+        narrationLineCount: qm.narrationLines.length,
+        sfxCues: qm.sfxCues,
+        visualCueAnchors: qm.visualCueAnchors,
+      };
+    }
   }
 
   const lines = normalized.split('\n');
@@ -357,5 +386,8 @@ export function estimateScriptMetrics(
     isScreenplay: parsed.isScreenplay,
     visualCues: parsed.visualCues,
     strippedCueCount: parsed.strippedCueCount,
+    isQuoteMarkup: !!parsed.isQuoteMarkup,
+    narrationLineCount: parsed.narrationLineCount ?? 0,
+    sfxCount: parsed.sfxCues?.length ?? 0,
   };
 }

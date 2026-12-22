@@ -168,6 +168,8 @@ export interface TranscriptChunk {
 
 export interface SceneItem {
   id: string;
+  /** Sound effects (from '''triple quotes''' in the script) played at the start of this scene. */
+  sfxCues?: string[];
   narration: string;
   subtitleText: string;
   visualType: VisualType;
