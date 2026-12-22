@@ -31,9 +31,9 @@ export const RENDER_LIMITS = {
   maxActiveJobs: 4,
   maxScenes: 5000,
   maxFramesPerRequest: 240,
-  maxFramesPerScene: 3600,
+  maxFramesPerScene: 43200, // 30 minutes at 24 fps; long single scenes are valid
   maxFrameBytes: 4 * 1024 * 1024,
-  maxJobFrameBytes: 1536 * 1024 * 1024,
+  maxJobFrameBytes: 8 * 1024 * 1024 * 1024,
   maxAudioBytes: 700 * 1024 * 1024,
 } as const;
 
@@ -221,6 +221,14 @@ export async function encodeSceneSegment(params: {
   const framePattern = resolveInsideJob(sceneDir, 'frame_%05d.jpg');
 
   const bin = resolveFfmpegBin();
+  // Encoding time grows with scene length, so scale the timeout instead of using a fixed 3 minutes.
+  let sceneFrameCount = 0;
+  try {
+    sceneFrameCount = fs.readdirSync(sceneDir).length;
+  } catch {
+    // directory missing; ffmpeg will report the real error
+  }
+  const encodeTimeoutMs = Math.min(45 * 60_000, Math.max(180_000, sceneFrameCount * 500));
   try {
     await execFileAsync(
       bin,
@@ -256,7 +264,7 @@ export async function encodeSceneSegment(params: {
         String(meta.fps),
         segmentPath,
       ],
-      { timeout: 180_000, maxBuffer: 16 * 1024 * 1024 },
+      { timeout: encodeTimeoutMs, maxBuffer: 16 * 1024 * 1024 },
     );
   } finally {
     // Always purge raw JPEG frames immediately to keep disk & RAM usage minimal across 40+ scenes
@@ -402,7 +410,7 @@ export async function finalizeRenderJob(params: {
   }
 
   await execFileAsync(bin, args, {
-    timeout: 600_000,
+    timeout: 30 * 60_000,
     maxBuffer: 24 * 1024 * 1024,
   });
 
