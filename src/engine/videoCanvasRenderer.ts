@@ -1,3 +1,4 @@
+import { getExportDimensions } from '../utils/exportQuality';
 import type {
   AspectRatio,
   CameraMotion,
@@ -29,16 +30,7 @@ export function getCanvasDimensions(
   aspectRatio: AspectRatio,
   resolution: ExportResolution = '720p',
 ): { width: number; height: number } {
-  const isFullHd = resolution === '1080p';
-  switch (aspectRatio) {
-    case '9:16':
-      return isFullHd ? { width: 1080, height: 1920 } : { width: 720, height: 1280 };
-    case '1:1':
-      return { width: 1080, height: 1080 };
-    case '16:9':
-    default:
-      return isFullHd ? { width: 1920, height: 1080 } : { width: 1280, height: 720 };
-  }
+  return getExportDimensions(aspectRatio, resolution);
 }
 
 function getCameraTransform(
@@ -444,9 +436,24 @@ function drawStatCardPanel(
   const heroLineHeight = heroSize * 1.15;
   const heroStartY = cardY + cardH * 0.39 - ((heroLines.length - 1) * heroLineHeight) / 2;
 
+  // Count the hero number up from 0 over the first ~1.1s so the opening card is never a still frame.
+  // Layout above is measured on the final text, so nothing jitters while the digits change.
+  const countT = clamp(localTime / 1.1, 0, 1);
+  const countEase = 1 - Math.pow(1 - countT, 3);
+  const animateHeroLine = (line: string): string =>
+    line.replace(/\d[\d,]*(?:\.\d+)?/, (token) => {
+      if (/^(?:19|20)\d\d$/.test(token)) return token;
+      const target = Number(token.replace(/,/g, ''));
+      if (!Number.isFinite(target)) return token;
+      const decimals = token.includes('.') ? token.split('.')[1].length : 0;
+      const val = target * countEase;
+      const text = decimals > 0 ? val.toFixed(decimals) : Math.round(val).toString();
+      return token.includes(',') ? Number(text).toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals }) : text;
+    });
+
   ctx.fillStyle = '#FBBF24';
   heroLines.forEach((line, idx) => {
-    ctx.fillText(line, width / 2, heroStartY + idx * heroLineHeight);
+    ctx.fillText(animateHeroLine(line), width / 2, heroStartY + idx * heroLineHeight);
   });
 
   // Supporting headline / context line

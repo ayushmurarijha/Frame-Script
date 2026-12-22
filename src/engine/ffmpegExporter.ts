@@ -1,6 +1,9 @@
+import { DEFAULT_EXPORT_QUALITY, EXPORT_QUALITY_PROFILES, getFrameJpegQuality, isExportQuality, normalizeExportFps } from '../utils/exportQuality';
 import type {
   AspectRatio,
   AudioSettings,
+  ExportFps,
+  ExportQuality,
   ExportResolution,
   NarratorAvatarSettings,
   SceneItem,
@@ -167,6 +170,8 @@ export async function exportProjectWithFfmpeg(params: {
   scenes: SceneItem[];
   aspectRatio: AspectRatio;
   resolution?: ExportResolution;
+  fps?: ExportFps;
+  quality?: ExportQuality;
   subtitles: SubtitleSettings;
   audioSettings: AudioSettings;
   narrator?: NarratorAvatarSettings;
@@ -191,14 +196,17 @@ export async function exportProjectWithFfmpeg(params: {
     onLog,
     signal,
   } = params;
+  const renderFps = normalizeExportFps(params.fps);
+  const quality: ExportQuality = isExportQuality(params.quality) ? params.quality : DEFAULT_EXPORT_QUALITY;
+  const frameJpegQuality = getFrameJpegQuality(quality, resolution);
 
   if (scenes.length === 0) {
     throw new Error('No scenes to export.');
   }
 
-  // Quantize scene durations to integer frames at RENDER_FPS so master WAV voice cues and
+  // Quantize scene durations to integer frames at the chosen fps so master WAV voice cues and
   // concatenated MP4 scene segments never accumulate rounding drift over long timelines.
-  const quantizedScenes = quantizeScenesForFps(scenes, RENDER_FPS);
+  const quantizedScenes = quantizeScenesForFps(scenes, renderFps);
 
   const { width, height } = getCanvasDimensions(aspectRatio, resolution);
   let jobId = '';
@@ -211,14 +219,14 @@ export async function exportProjectWithFfmpeg(params: {
 
   try {
     onProgress(2, `Initializing ${resolution.toUpperCase()} FFmpeg render...`);
-    onLog?.('FFmpeg Export', `Starting ${width}x${height} @ ${RENDER_FPS}fps render for ${quantizedScenes.length} scenes.`);
+    onLog?.('FFmpeg Export', `Starting ${width}x${height} @ ${renderFps}fps (${EXPORT_QUALITY_PROFILES[quality].label} quality) render for ${quantizedScenes.length} scenes.`);
 
     // 1. Initialize server FFmpeg workspace
     const initResp = await fetch('/api/render/init', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal,
-      body: JSON.stringify({ width, height, fps: RENDER_FPS }),
+      body: JSON.stringify({ width, height, fps: renderFps, quality }),
     });
     const initData = await parseJsonResponse<{ jobId?: string; error?: string }>(initResp);
     if (!initResp.ok || !initData.jobId) {
@@ -286,7 +294,7 @@ export async function exportProjectWithFfmpeg(params: {
       checkAborted();
       const scene = quantizedScenes[sceneIdx];
       const dur = scene.duration;
-      const sceneFrameCount = Math.max(12, Math.round(dur * RENDER_FPS));
+      const sceneFrameCount = Math.max(12, Math.round(dur * renderFps));
 
       const basePct = 10 + Math.round((sceneIdx / quantizedScenes.length) * 76);
       onProgress(
@@ -301,7 +309,7 @@ export async function exportProjectWithFfmpeg(params: {
 
       for (let f = 0; f < sceneFrameCount; f++) {
         checkAborted();
-        const t = sceneStartTimelineSec + f / RENDER_FPS + 1e-4;
+        const t = sceneStartTimelineSec + f / renderFps + 1e-4;
         renderTimelineFrame(
           ctx,
           width,
@@ -314,7 +322,7 @@ export async function exportProjectWithFfmpeg(params: {
           voiceBuffers,
         );
 
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+        const dataUrl = canvas.toDataURL('image/jpeg', frameJpegQuality);
         frameBatch.push(dataUrl);
         batchBytes += dataUrl.length;
 

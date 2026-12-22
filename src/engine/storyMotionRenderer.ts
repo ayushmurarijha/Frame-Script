@@ -6,6 +6,7 @@ import type {
   StoryMotionConfig,
   StoryMotionTemplate,
 } from '../types/video';
+import { resolveMetricTrend } from './metricText';
 import { getCachedBlurredBackdrop, getCinematicGrade } from './cinematicEffects';
 import { computeSpeechMotionState, type SpeechMotionState } from './speechMotionSync';
 
@@ -960,10 +961,15 @@ function animateMetricString(startStr: string | undefined, endStr: string | unde
   const hasComma = match[2].includes(',');
   const decimals = match[2].includes('.') ? match[2].split('.')[1].length : 0;
 
+  // A signed target ("-18.8%", "+26%") is a change versus zero, so the counter must run
+  // 0 -> -18.8, never 100 -> -18.8 (which flashed "95.8%" on a figure that should only fall).
+  const endIsDelta = match[2].startsWith('-') || prefix.includes('+');
+
   let rawStart = 0;
-  if (startStr) {
+  if (startStr && !endIsDelta) {
     const sm = startStr.match(/-?\d[\d,]*(?:\.\d+)?/);
-    if (sm) rawStart = Number(sm[0].replace(/,/g, ''));
+    // A year label ("1996") is an axis caption, not a value to count up from.
+    if (sm && !/^(?:19|20)\d\d$/.test(sm[0])) rawStart = Number(sm[0].replace(/,/g, ''));
   }
 
   const val = lerp(rawStart, rawEnd, easeOutCubic(t));
@@ -1008,9 +1014,11 @@ function renderGrowthCurve(
     ctx.stroke();
   }
 
-  // Smooth S-curve + exponential surge trajectory
+  // Smooth S-curve + exponential surge trajectory (mirrored into a decline when the metric falls)
+  const trend = resolveMetricTrend(cfg);
   const sampleY = (u: number) => {
-    const curve = Math.pow(u, 1.55) * 0.78 + Math.sin(u * Math.PI * 1.5) * 0.06 + u * 0.18;
+    const rise = Math.pow(u, 1.55) * 0.78 + Math.sin(u * Math.PI * 1.5) * 0.06 + u * 0.18;
+    const curve = trend === 'down' ? 1 - rise : rise;
     return chartBottom - clamp(curve, 0.04, 0.96) * chartH;
   };
 

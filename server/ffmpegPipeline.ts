@@ -4,6 +4,13 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { promisify } from 'util';
+import type { ExportQuality } from '../src/types/video.ts';
+import {
+  DEFAULT_EXPORT_QUALITY,
+  EXPORT_QUALITY_PROFILES,
+  getSceneEncodeTimeoutMs,
+  isExportQuality,
+} from '../src/utils/exportQuality.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -43,6 +50,7 @@ interface RenderJobMeta {
   width: number;
   height: number;
   fps: number;
+  quality: ExportQuality;
   createdAt: number;
   expiresAt: number;
   audioPath: string | null;
@@ -115,6 +123,7 @@ export function initRenderJob(params: {
   width: number;
   height: number;
   fps?: number;
+  quality?: unknown;
 }): RenderJobMeta {
   sweepExpiredRenderJobs();
   if (activeJobs.size >= RENDER_LIMITS.maxActiveJobs) {
@@ -122,9 +131,11 @@ export function initRenderJob(params: {
   }
   ensureRenderRoot();
 
-  const safeW = Math.max(360, Math.min(2160, Math.round(params.width / 2) * 2));
-  const safeH = Math.max(360, Math.min(2160, Math.round(params.height / 2) * 2));
-  const safeFps = Math.max(12, Math.min(30, Math.round(params.fps ?? 24)));
+  // Up to 4K (3840 on the long side). Dimensions stay even for yuv420p.
+  const safeW = Math.max(360, Math.min(3840, Math.round(params.width / 2) * 2));
+  const safeH = Math.max(360, Math.min(3840, Math.round(params.height / 2) * 2));
+  const safeFps = Math.max(12, Math.min(60, Math.round(params.fps ?? 24)));
+  const safeQuality: ExportQuality = isExportQuality(params.quality) ? params.quality : DEFAULT_EXPORT_QUALITY;
 
   const jobId = `job_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
   const jobDir = resolveInsideJob(RENDER_ROOT, jobId);
@@ -137,6 +148,7 @@ export function initRenderJob(params: {
     width: safeW,
     height: safeH,
     fps: safeFps,
+    quality: safeQuality,
     createdAt: now,
     expiresAt: now + JOB_TTL_MS,
     audioPath: null,
@@ -228,7 +240,8 @@ export async function encodeSceneSegment(params: {
   } catch {
     // directory missing; ffmpeg will report the real error
   }
-  const encodeTimeoutMs = Math.min(45 * 60_000, Math.max(180_000, sceneFrameCount * 500));
+  const profile = EXPORT_QUALITY_PROFILES[meta.quality];
+  const encodeTimeoutMs = getSceneEncodeTimeoutMs(sceneFrameCount, meta.width, meta.height, meta.quality);
   try {
     await execFileAsync(
       bin,
@@ -243,9 +256,9 @@ export async function encodeSceneSegment(params: {
         '-c:v',
         'libx264',
         '-preset',
-        'veryfast',
+        profile.preset,
         '-crf',
-        '19',
+        String(profile.crf),
         '-pix_fmt',
         'yuv420p',
         '-color_primaries',
@@ -257,7 +270,7 @@ export async function encodeSceneSegment(params: {
         '-color_range',
         'tv',
         '-video_track_timescale',
-        '24000',
+        String(meta.fps * 1000),
         '-vsync',
         'cfr',
         '-r',
@@ -397,7 +410,7 @@ export async function finalizeRenderJob(params: {
       '-c:a',
       'aac',
       '-b:a',
-      '192k',
+      `${EXPORT_QUALITY_PROFILES[meta.quality].audioKbps}k`,
       ...(hasAllDurations && totalDuration > 0
         ? ['-t', totalDuration.toFixed(6)]
         : ['-shortest']),

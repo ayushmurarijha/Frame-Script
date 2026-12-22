@@ -1,6 +1,8 @@
+import { DEFAULT_EXPORT_QUALITY, EXPORT_QUALITY_PROFILES, isExportQuality } from '../utils/exportQuality';
 import type {
   AspectRatio,
   AudioSettings,
+  ExportQuality,
   ExportResolution,
   NarratorAvatarSettings,
   SceneItem,
@@ -94,6 +96,7 @@ export async function exportProjectToVideo(params: {
   scenes: SceneItem[];
   aspectRatio: AspectRatio;
   resolution?: ExportResolution;
+  quality?: ExportQuality;
   subtitles: SubtitleSettings;
   audioSettings: AudioSettings;
   narrator?: NarratorAvatarSettings;
@@ -107,6 +110,7 @@ export async function exportProjectToVideo(params: {
     scenes,
     aspectRatio,
     resolution = '720p',
+    quality: requestedQuality,
     subtitles,
     audioSettings,
     narrator,
@@ -225,7 +229,9 @@ export async function exportProjectToVideo(params: {
   }
 
   // Adaptive HD bitrate so 10-30 minute exports remain crisp while staying browser memory-safe
-  const videoBitsPerSecond =
+  const qualityProfile =
+    EXPORT_QUALITY_PROFILES[isExportQuality(requestedQuality) ? requestedQuality : DEFAULT_EXPORT_QUALITY];
+  const baseBitsPerSecond =
     totalDuration > 1200
       ? 2_400_000
       : totalDuration > 600
@@ -233,6 +239,11 @@ export async function exportProjectToVideo(params: {
         : totalDuration > 180
           ? 4_200_000
           : 5_500_000;
+  // Scale with canvas size (relative to 1080p) and the chosen quality preset, capped for browser memory.
+  const pixelScale = Math.min(4, (width * height) / (1920 * 1080));
+  const videoBitsPerSecond = Math.round(
+    Math.min(40_000_000, baseBitsPerSecond * Math.max(0.5, pixelScale) * qualityProfile.browserBitrateScale),
+  );
 
   // Combine video stream from canvas with mixed studio audio stream
   const videoStream = canvas.captureStream(30);
@@ -248,7 +259,7 @@ export async function exportProjectToVideo(params: {
       ? {
           mimeType,
           videoBitsPerSecond,
-          audioBitsPerSecond: 160_000,
+          audioBitsPerSecond: qualityProfile.audioKbps * 1000,
         }
       : undefined,
   );
