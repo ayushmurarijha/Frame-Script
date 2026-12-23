@@ -1,5 +1,11 @@
 import type { SubtitleSettings, WordTiming } from '../types/video';
 import { computeFallbackWordTimings } from './subtitleSync';
+import {
+  balanceSubtitleLines,
+  matchPopupEmojiForWord,
+  parseWordColorOverride,
+  resolveSubtitleFontStack,
+} from '../utils/subtitleIntelligence';
 
 interface SubtitleCue {
   words: WordTiming[];
@@ -143,21 +149,24 @@ export function renderSubtitles(
       : settings.preset === 'cinema-classic'
         ? 500
         : 600;
-  const fontFamily =
-    settings.preset === 'creator-pop'
-      ? '"Bricolage Grotesque", "Plus Jakarta Sans", sans-serif'
-      : '"Plus Jakarta Sans", sans-serif';
+  const fontFamily = settings.fontFamily
+    ? resolveSubtitleFontStack(settings.fontFamily, text)
+    : resolveSubtitleFontStack(undefined, text);
 
   ctx.save();
   ctx.font = `${fontWeight} ${fontSize}px ${fontFamily}`;
   ctx.textBaseline = 'middle';
 
   const maxLineWidth = isVertical ? width * 0.80 : width * 0.84;
-  const displayWords = activeCue.words.map((w, idx) => ({
-    ...w,
-    label: settings.uppercase ? w.word.toUpperCase() : w.word,
-    isActive: idx === activeWordIdx,
-  }));
+  const displayWords = activeCue.words.map((w, idx) => {
+    const parsedColor = parseWordColorOverride(w.word);
+    return {
+      ...w,
+      label: settings.uppercase ? parsedColor.text.toUpperCase() : parsedColor.text,
+      overrideColor: parsedColor.color,
+      isActive: idx === activeWordIdx,
+    };
+  });
 
   // Auto-downscale fontSize if any single word exceeds maxLineWidth so long terms never clip off-screen
   const longestWordW = Math.max(
@@ -187,6 +196,9 @@ export function renderSubtitles(
     }
   }
   if (currentLine.length > 0) lines.push(currentLine);
+  const balancedLines = balanceSubtitleLines(lines);
+  lines.length = 0;
+  lines.push(...balancedLines);
 
   const lineHeight = fontSize * 1.32;
   const totalBlockH = lines.length * lineHeight;
@@ -209,16 +221,26 @@ export function renderSubtitles(
   if (settings.preset === 'broadcast-box') {
     const padX = fontSize * 0.7;
     const padY = fontSize * 0.38;
-    ctx.fillStyle = 'rgba(11, 13, 18, 0.84)';
-    drawRoundedBox(
-      ctx,
-      width / 2 - widest / 2 - padX,
-      startY - lineHeight / 2 - padY,
-      widest + padX * 2,
-      totalBlockH + padY * 2,
-      10 * resScale,
-    );
-    ctx.fill();
+    const bx = width / 2 - widest / 2 - padX;
+    const by = startY - lineHeight / 2 - padY;
+    const bw = widest + padX * 2;
+    const bh = totalBlockH + padY * 2;
+    ctx.save();
+    if (settings.frostedGlass) {
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.58)';
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+      ctx.shadowBlur = 18 * resScale;
+      drawRoundedBox(ctx, bx, by, bw, bh, 12 * resScale);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+      ctx.lineWidth = Math.max(1, resScale);
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = 'rgba(11, 13, 18, 0.84)';
+      drawRoundedBox(ctx, bx, by, bw, bh, 10 * resScale);
+      ctx.fill();
+    }
+    ctx.restore();
   }
 
   // Render each line word by word so active word highlight is pixel-accurate
@@ -231,7 +253,20 @@ export function renderSubtitles(
       const wordW = ctx.measureText(word.label).width;
       const isActiveHighlight = settings.highlightActiveWord && word.isActive;
       const isKeyNumber = KEY_NUMBER_RE.test(word.label);
-      const highlight = isActiveHighlight || isKeyNumber;
+      const highlight = isActiveHighlight || isKeyNumber || Boolean(word.overrideColor);
+      const activeFillColor = word.overrideColor || settings.accentColor;
+
+      // Optional crisp Emoji Pop-Up above active key words in 9:16 Shorts mode
+      if (settings.emojiPopups && isVertical && word.isActive) {
+        const popEmoji = matchPopupEmojiForWord(word.label);
+        if (popEmoji) {
+          ctx.save();
+          ctx.font = `${Math.round(fontSize * 1.15)}px "Apple Color Emoji", "Segoe UI Emoji", sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.fillText(popEmoji, x + wordW / 2, y - fontSize * 1.15);
+          ctx.restore();
+        }
+      }
 
       if (settings.preset === 'creator-pop') {
         ctx.save();
@@ -250,28 +285,28 @@ export function renderSubtitles(
         ctx.strokeText(word.label, x, y);
         ctx.shadowBlur = 0;
         ctx.shadowOffsetY = 0;
-        ctx.fillStyle = highlight ? settings.accentColor : '#FFFFFF';
+        ctx.fillStyle = highlight ? activeFillColor : '#FFFFFF';
         ctx.fillText(word.label, x, y);
         ctx.restore();
       } else if (settings.preset === 'broadcast-box') {
-        ctx.fillStyle = highlight ? settings.accentColor : '#F8FAFC';
+        ctx.fillStyle = highlight ? activeFillColor : '#F8FAFC';
         ctx.fillText(word.label, x, y);
       } else if (settings.preset === 'cinema-classic') {
         ctx.shadowColor = 'rgba(0, 0, 0, 0.85)';
         ctx.shadowBlur = 14 * resScale;
         ctx.shadowOffsetY = 2 * resScale;
-        ctx.fillStyle = highlight ? settings.accentColor : '#FBF9F5';
+        ctx.fillStyle = highlight ? activeFillColor : '#FBF9F5';
         ctx.fillText(word.label, x, y);
         ctx.shadowBlur = 0;
         ctx.shadowOffsetY = 0;
       } else if (settings.preset === 'minimal-ink') {
         if (isLightBackdrop) {
-          ctx.fillStyle = highlight ? settings.accentColor : '#15171C';
+          ctx.fillStyle = highlight ? activeFillColor : '#15171C';
           ctx.fillText(word.label, x, y);
         } else {
           ctx.shadowColor = 'rgba(0, 0, 0, 0.7)';
           ctx.shadowBlur = 10 * resScale;
-          ctx.fillStyle = highlight ? settings.accentColor : '#F4F6F8';
+          ctx.fillStyle = highlight ? activeFillColor : '#F4F6F8';
           ctx.fillText(word.label, x, y);
           ctx.shadowBlur = 0;
         }

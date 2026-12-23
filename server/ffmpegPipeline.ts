@@ -4,7 +4,15 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { promisify } from 'util';
-import type { ExportQuality } from '../src/types/video.ts';
+import type { ExportQuality, VoiceEqPreset } from '../src/types/video.ts';
+import { getVoiceEqFilter } from '../src/utils/audioMastering.ts';
+import {
+  buildVideoEncoderArgs,
+  checkTempDiskSpace,
+  detectHardwareVideoEncoder,
+  isValidSegmentDuration,
+  purgeOrphanedRenderJobs,
+} from './renderPerformance.ts';
 import {
   DEFAULT_EXPORT_QUALITY,
   EXPORT_QUALITY_PROFILES,
@@ -83,6 +91,11 @@ function resolveInsideJob(jobDir: string, ...segments: string[]): string {
 
 /** Removes finished/abandoned jobs on a timer, not only when a new job starts. */
 export function startRenderJobSweeper(intervalMs = 5 * 60 * 1000): () => void {
+  // Auto-cleanup abandoned /tmp render folders older than 24h on server startup
+  const purged = purgeOrphanedRenderJobs(RENDER_ROOT, 24 * 60 * 60 * 1000);
+  if (purged > 0) {
+    console.log(`Purged ${purged} orphaned render folder(s) older than 24h.`);
+  }
   const timer = setInterval(sweepExpiredRenderJobs, intervalMs);
   timer.unref?.();
   return () => clearInterval(timer);
@@ -130,6 +143,13 @@ export function initRenderJob(params: {
     throw new Error('The server is already rendering the maximum number of videos. Please retry in a few minutes.');
   }
   ensureRenderRoot();
+  const minRequiredDisk = params.width * params.height >= 2560 * 1440 ? 2 * 1024 * 1024 * 1024 : 512 * 1024 * 1024;
+  const disk = checkTempDiskSpace(RENDER_ROOT, minRequiredDisk);
+  if (!disk.ok) {
+    throw new Error(
+      `Insufficient free disk space in /tmp (${Math.round(disk.freeBytes / (1024 * 1024))} MB free; need at least ${Math.round(minRequiredDisk / (1024 * 1024))} MB).`,
+    );
+  }
 
   // Up to 4K (3840 on the long side). Dimensions stay even for yuv420p.
   const safeW = Math.max(360, Math.min(3840, Math.round(params.width / 2) * 2));
@@ -250,7 +270,8 @@ export async function encodeSceneSegment(params: {
   }
   const profile = EXPORT_QUALITY_PROFILES[meta.quality];
   const encodeTimeoutMs = getSceneEncodeTimeoutMs(sceneFrameCount, meta.width, meta.height, meta.quality);
-  try {
+  const hwEncoder = await detectHardwareVideoEncoder(bin);
+  const runEncodeWith = async (encoder: 'h264_videotoolbox' | 'libx264') => {
     await execFileAsync(
       bin,
       [
@@ -261,12 +282,7 @@ export async function encodeSceneSegment(params: {
         framePattern,
         '-vf',
         `scale=${meta.width}:${meta.height}:in_range=full:out_range=tv:out_color_matrix=bt709:flags=lanczos`,
-        '-c:v',
-        'libx264',
-        '-preset',
-        profile.preset,
-        '-crf',
-        String(profile.crf),
+        ...buildVideoEncoderArgs(encoder, profile.preset, profile.crf, meta.width, meta.height),
         '-pix_fmt',
         'yuv420p',
         '-color_primaries',
@@ -287,6 +303,19 @@ export async function encodeSceneSegment(params: {
       ],
       { timeout: encodeTimeoutMs, maxBuffer: 16 * 1024 * 1024 },
     );
+  };
+
+  try {
+    try {
+      await runEncodeWith(hwEncoder);
+    } catch (hwErr) {
+      if (hwEncoder === 'h264_videotoolbox') {
+        console.warn('h264_videotoolbox failed, falling back to libx264:', hwErr);
+        await runEncodeWith('libx264');
+      } else {
+        throw hwErr;
+      }
+    }
   } finally {
     // Always purge raw JPEG frames immediately to keep disk & RAM usage minimal across 40+ scenes
     meta.frameBytesWritten = 0;
@@ -370,8 +399,9 @@ export function saveJobMasterAudio(
 export async function finalizeRenderJob(params: {
   jobId: string;
   sceneCount: number;
+  voiceEqPreset?: VoiceEqPreset;
 }): Promise<{ jobId: string; downloadUrl: string; sizeBytes: number }> {
-  const { jobId, sceneCount } = params;
+  const { jobId, sceneCount, voiceEqPreset } = params;
   if (!isValidJobId(jobId)) throw new Error('Invalid render job ID.');
   const meta = activeJobs.get(jobId);
   if (!meta) throw new Error('Render job not found or expired.');
@@ -385,6 +415,10 @@ export async function finalizeRenderJob(params: {
     const segPath = resolveInsideJob(meta.jobDir, `scene_${String(i).padStart(4, '0')}.mp4`);
     if (!fs.existsSync(segPath)) {
       throw new Error(`Missing rendered segment for scene ${i + 1}.`);
+    }
+    const probedDur = meta.segmentDurations.get(i);
+    if (probedDur !== undefined && !isValidSegmentDuration(probedDur, 0.2)) {
+      throw new Error(`Frame-skip glitch detected: scene ${i + 1} encoded with invalid duration (${probedDur}s).`);
     }
     segmentPaths.push(segPath);
     // Relative path inside concat.txt since concat.txt sits in meta.jobDir
@@ -416,7 +450,12 @@ export async function finalizeRenderJob(params: {
       '-c:v',
       'copy',
       '-af',
-      'loudnorm=I=-14:TP=-1.5:LRA=11',
+      [
+        'highpass=f=80',
+        getVoiceEqFilter(voiceEqPreset),
+        'acompressor=threshold=-20dB:ratio=2.5:attack=10:release=120',
+        'loudnorm=I=-14:TP=-1.5:LRA=11',
+      ].filter(Boolean).join(','),
       '-c:a',
       'aac',
       '-b:a',

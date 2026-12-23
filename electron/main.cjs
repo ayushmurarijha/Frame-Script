@@ -280,3 +280,23 @@ if (!app.requestSingleInstanceLock()) {
     stopServer();
   });
 }
+
+
+ipcMain.handle('dialog:saveProject', async (_ev, { defaultName, content }) => {
+  const { canceled, filePath } = await dialog.showSaveDialog({
+    defaultPath: defaultName || 'project.framescript.json',
+    filters: [{ name: 'FrameScript Project', extensions: ['json'] }],
+  });
+  if (canceled || !filePath) return { canceled: true };
+  fs.writeFileSync(filePath, content, 'utf-8');
+  return { canceled: false, filePath };
+});
+
+ipcMain.handle('dialog:openProject', async () => {
+  const { canceled, filePaths } = await dialog.showOpenDialog({
+    properties: ['openFile'],
+    filters: [{ name: 'FrameScript Project', extensions: ['json'] }],
+  });
+  if (canceled || !filePaths?.[0]) return { canceled: true };
+  return { canceled: false, content: fs.readFileSync(filePaths[0], 'utf-8'), filePath: filePaths[0] };
+});

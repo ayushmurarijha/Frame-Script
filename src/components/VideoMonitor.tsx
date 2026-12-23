@@ -12,6 +12,7 @@ import {
   SkipBack,
   SkipForward,
   Volume2,
+  Maximize2,
   VolumeX,
   X,
 } from 'lucide-react';
@@ -121,6 +122,8 @@ export function VideoMonitor({
   const [driveProgress, setDriveProgress] = useState(0);
   const [driveError, setDriveError] = useState<string | null>(null);
   const [driveResult, setDriveResult] = useState<DriveUploadResult | null>(null);
+  const [safeZoneOverlay, setSafeZoneOverlay] = useState<'none' | 'yt-shorts' | 'ig-reels'>('none');
+  const [showEndScreenGuide, setShowEndScreenGuide] = useState(false);
 
   useEffect(() => {
     const unsub = subscribeDriveAuth(setDriveAuth);
@@ -273,6 +276,50 @@ export function VideoMonitor({
               className="max-w-full max-h-full w-auto h-auto object-contain rounded-md border border-white/[0.1] bg-black cursor-pointer shadow-2xl"
               style={{ aspectRatio: `${width} / ${height}` }}
             />
+            {/* Safe-Zone Overlay for YouTube Shorts / Instagram Reels (preview-only) */}
+            {safeZoneOverlay !== 'none' && aspectRatio === '9:16' && (
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                <div
+                  className="relative h-full max-h-full border border-dashed border-amber-400/70"
+                  style={{ aspectRatio: '9 / 16' }}
+                >
+                  {/* Right-side action buttons zone */}
+                  <div
+                    className="absolute right-1.5 bottom-[14%] w-[16%] h-[42%] rounded bg-red-500/20 border border-red-400/60 flex items-center justify-center text-[9px] font-mono text-red-200 text-center px-0.5"
+                  >
+                    {safeZoneOverlay === 'ig-reels' ? 'Reels Icons' : 'Shorts Icons'}
+                  </div>
+                  {/* Bottom caption / channel bar zone */}
+                  <div
+                    className={`absolute left-1.5 right-1.5 bottom-1.5 rounded bg-red-500/20 border border-red-400/60 flex items-center justify-center text-[9px] font-mono text-red-200 ${
+                      safeZoneOverlay === 'ig-reels' ? 'h-[22%]' : 'h-[18%]'
+                    }`}
+                  >
+                    {safeZoneOverlay === 'ig-reels' ? 'IG Reels Caption Zone' : 'YT Shorts Caption Zone'}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* YouTube End-Screen Card Layout Guide (final 15s preview wireframe) */}
+            {showEndScreenGuide && aspectRatio === '16:9' && totalDuration > 15 && totalDuration - currentTime <= 15 && (
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                <div
+                  className="relative w-full max-w-full h-full max-h-full"
+                  style={{ aspectRatio: '16 / 9' }}
+                >
+                  <div className="absolute left-[6%] bottom-[16%] w-[28%] h-[28%] rounded border-2 border-dashed border-sky-400/80 bg-sky-500/15 flex items-center justify-center text-[10px] font-mono text-sky-200">
+                    End-Screen Video 1
+                  </div>
+                  <div className="absolute right-[6%] bottom-[16%] w-[28%] h-[28%] rounded border-2 border-dashed border-sky-400/80 bg-sky-500/15 flex items-center justify-center text-[10px] font-mono text-sky-200">
+                    End-Screen Video 2
+                  </div>
+                  <div className="absolute left-1/2 -translate-x-1/2 bottom-[20%] w-[14%] aspect-square rounded-full border-2 border-dashed border-emerald-400/80 bg-emerald-500/15 flex items-center justify-center text-[9px] font-mono text-emerald-200">
+                    Subscribe
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -515,6 +562,61 @@ export function VideoMonitor({
           className="p-2 rounded-md text-[#9CA3AF] hover:text-white hover:bg-white/[0.06] transition-colors shrink-0"
         >
           {muted ? <VolumeX className="w-4 h-4 text-[#E85D2A]" /> : <Volume2 className="w-4 h-4" />}
+        </button>
+
+        {aspectRatio === '9:16' && (
+          <button
+            type="button"
+            onClick={() =>
+              setSafeZoneOverlay((prev) =>
+                prev === 'none' ? 'yt-shorts' : prev === 'yt-shorts' ? 'ig-reels' : 'none',
+              )
+            }
+            className={`px-2 py-1 rounded text-[10px] font-mono border transition-colors shrink-0 ${
+              safeZoneOverlay !== 'none'
+                ? 'border-amber-400/60 bg-amber-500/15 text-amber-200'
+                : 'border-white/[0.1] bg-white/[0.04] text-[#9CA3AF] hover:text-white'
+            }`}
+            title="Cycle 9:16 Safe-Zone Overlay: Off / YouTube Shorts / Instagram Reels"
+          >
+            {safeZoneOverlay === 'none'
+              ? 'Safe Zone'
+              : safeZoneOverlay === 'yt-shorts'
+                ? 'YT Shorts Zone'
+                : 'IG Reels Zone'}
+          </button>
+        )}
+        {aspectRatio === '16:9' && (
+          <button
+            type="button"
+            onClick={() => setShowEndScreenGuide((v) => !v)}
+            className={`px-2 py-1 rounded text-[10px] font-mono border transition-colors shrink-0 ${
+              showEndScreenGuide
+                ? 'border-sky-400/60 bg-sky-500/15 text-sky-200'
+                : 'border-white/[0.1] bg-white/[0.04] text-[#9CA3AF] hover:text-white'
+            }`}
+            title="Show YouTube End-Screen 2-video + subscribe wireframe during final 15s"
+          >
+            End-Screen Guide
+          </button>
+        )}
+        <button
+          type="button"
+          disabled={scenes.length === 0}
+          onClick={() => {
+            const el = canvasRef.current;
+            if (!el) return;
+            if (document.fullscreenElement) {
+              void document.exitFullscreen().catch(() => {});
+            } else {
+              void el.requestFullscreen?.().catch(() => {});
+            }
+          }}
+          aria-label="Toggle fullscreen monitor"
+          title="Fullscreen Monitor Mode"
+          className="p-2 rounded-md text-[#9CA3AF] hover:text-white hover:bg-white/[0.06] disabled:opacity-35 transition-colors shrink-0"
+        >
+          <Maximize2 className="w-4 h-4" />
         </button>
       </div>
     </div>

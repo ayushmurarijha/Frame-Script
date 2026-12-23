@@ -1,3 +1,12 @@
+import { useState } from 'react';
+import {
+  CURATED_SUBTITLE_FONTS,
+  buildAssContent,
+  buildEnglishSrtContent,
+  buildVttContent,
+  loadSavedBrandPresets,
+  saveBrandPreset,
+} from '../utils/subtitleIntelligence';
 import type {
   SceneItem,
   SubtitlePosition,
@@ -26,7 +35,7 @@ function buildSrtContent(scenes: SceneItem[]): string {
   let cursor = 0;
   let index = 1;
   for (const scene of scenes) {
-    const dur = Math.max(0.5, scene.audioDuration || scene.duration || 3);
+    const dur = Math.max(0.5, scene.duration || 3);
     const text = (scene.subtitleText || scene.narration || '').trim();
     if (text) {
       blocks.push(`${index}
@@ -57,6 +66,18 @@ const ACCENT_SWATCHES = [
 ];
 
 export function SubtitlePanel({ subtitles, scenes = [], onChange }: SubtitlePanelProps) {
+  const [brandPresets, setBrandPresets] = useState(() => loadSavedBrandPresets());
+  const [newPresetName, setNewPresetName] = useState('');
+
+  const downloadTextFile = (filename: string, content: string, mime = 'text/plain;charset=utf-8') => {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
   const handleDownloadSrt = () => {
     if (scenes.length === 0) return;
     const srt = buildSrtContent(scenes);
@@ -80,15 +101,97 @@ export function SubtitlePanel({ subtitles, scenes = [], onChange }: SubtitlePane
           </p>
         </div>
         {scenes.length > 0 && (
+          <div className="flex flex-wrap justify-end gap-1">
+            <button
+              type="button"
+              onClick={handleDownloadSrt}
+              className="px-2 py-1 rounded text-[11px] font-medium bg-white/[0.06] hover:bg-white/[0.12] text-[#E5E7EB] border border-white/[0.1]"
+              title="Download original .SRT"
+            >
+              .SRT
+            </button>
+            <button
+              type="button"
+              onClick={() => downloadTextFile('captions-english.srt', buildEnglishSrtContent(scenes))}
+              className="px-2 py-1 rounded text-[11px] font-medium bg-white/[0.06] hover:bg-white/[0.12] text-emerald-200 border border-white/[0.1]"
+              title="Download auto-translated English .SRT"
+            >
+              EN .SRT
+            </button>
+            <button
+              type="button"
+              onClick={() => downloadTextFile('captions.vtt', buildVttContent(scenes), 'text/vtt;charset=utf-8')}
+              className="px-2 py-1 rounded text-[11px] font-medium bg-white/[0.06] hover:bg-white/[0.12] text-[#E5E7EB] border border-white/[0.1]"
+              title="Download WebVTT (.vtt)"
+            >
+              .VTT
+            </button>
+            <button
+              type="button"
+              onClick={() => downloadTextFile('captions.ass', buildAssContent(scenes, subtitles))}
+              className="px-2 py-1 rounded text-[11px] font-medium bg-white/[0.06] hover:bg-white/[0.12] text-[#E5E7EB] border border-white/[0.1]"
+              title="Download styled SubStation Alpha (.ass) for FFmpeg"
+            >
+              .ASS
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Saved Style & Brand Presets */}
+      <div className="rounded-md border border-white/[0.08] bg-[#101318] p-3 space-y-2">
+        <div className="text-xs font-medium text-[#E5E7EB]">Saved Brand Presets</div>
+        <div className="flex flex-wrap gap-1.5">
+          {brandPresets.map((bp) => (
+            <button
+              key={bp.id}
+              type="button"
+              onClick={() => update(bp.settings)}
+              className="px-2.5 py-1 rounded text-[11px] bg-white/[0.06] hover:bg-white/[0.14] text-[#E5E7EB] border border-white/[0.08]"
+            >
+              {bp.name}
+            </button>
+          ))}
+        </div>
+        <div className="flex gap-1.5 pt-1">
+          <input
+            type="text"
+            value={newPresetName}
+            onChange={(e) => setNewPresetName(e.target.value)}
+            placeholder="Save current style as..."
+            className="flex-1 min-w-0 px-2 py-1 text-xs bg-[#0E1013] border border-white/[0.1] rounded text-[#E5E7EB]"
+          />
           <button
             type="button"
-            onClick={handleDownloadSrt}
-            className="shrink-0 px-2.5 py-1.5 rounded-md text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] text-[#E5E7EB] border border-white/[0.1] transition-colors"
-            title="Download .SRT caption file for YouTube"
+            onClick={() => {
+              if (!newPresetName.trim()) return;
+              setBrandPresets(saveBrandPreset(newPresetName, subtitles));
+              setNewPresetName('');
+            }}
+            className="px-2.5 py-1 rounded text-xs font-medium bg-[#E85D2A] hover:bg-[#D45020] text-white"
           >
-            Export .SRT
+            Save
           </button>
-        )}
+        </div>
+      </div>
+
+      {/* Custom Google Fonts Loader */}
+      <div>
+        <label htmlFor="subtitle-font-family" className="block text-xs font-medium text-[#9CA3AF] mb-1.5">
+          Caption Font (Google Fonts + Devanagari)
+        </label>
+        <select
+          id="subtitle-font-family"
+          value={subtitles.fontFamily || 'Plus Jakarta Sans'}
+          onChange={(e) => update({ fontFamily: e.target.value as SubtitleSettings['fontFamily'] })}
+          className="w-full px-2.5 py-2 text-xs bg-[#0E1013] border border-white/[0.1] rounded-md text-[#F1F3F5]"
+        >
+          {CURATED_SUBTITLE_FONTS.map((f) => (
+            <option key={f.id} value={f.id}>
+              {f.label}
+            </option>
+          ))}
+        </select>
       </div>
 
       <div>
@@ -205,6 +308,29 @@ export function SubtitlePanel({ subtitles, scenes = [], onChange }: SubtitlePane
               />
             </label>
 
+            <label className="flex items-center justify-between cursor-pointer">
+              <span className="text-xs font-medium text-[#E5E7EB]">Frosted Glass Backdrop (Broadcast Box)</span>
+              <input
+                type="checkbox"
+                checked={Boolean(subtitles.frostedGlass)}
+                onChange={(e) => update({ frostedGlass: e.target.checked })}
+                className="w-4 h-4 accent-[#E85D2A] rounded"
+              />
+            </label>
+
+            <label className="flex items-center justify-between cursor-pointer">
+              <span className="text-xs font-medium text-[#E5E7EB]">Shorts Emoji Pop-Ups (9:16)</span>
+              <input
+                type="checkbox"
+                checked={Boolean(subtitles.emojiPopups)}
+                onChange={(e) => update({ emojiPopups: e.target.checked })}
+                className="w-4 h-4 accent-[#E85D2A] rounded"
+              />
+            </label>
+            <p className="text-[10px] text-[#6B7280]">
+              Tip: Wrap any word in <code className="text-[#9CA3AF]">{'{red:loss}'}</code> or <code className="text-[#9CA3AF]">{'{green:profit}'}</code> for manual color overrides.
+            </p>
+
             {subtitles.highlightActiveWord && (
               <div>
                 <div className="text-xs font-medium text-[#9CA3AF] mb-2">Highlight Color</div>
@@ -286,6 +412,23 @@ export function SubtitlePanel({ subtitles, scenes = [], onChange }: SubtitlePane
         <p className="text-[11px] text-[#6B7280] mt-1">
           Renders subtly in the top-right corner and fades out during the final 15s end-screen zone.
         </p>
+      </div>
+
+      <div className="border-t border-white/[0.08] pt-4">
+        <label className="flex items-center justify-between cursor-pointer">
+          <div>
+            <div className="text-xs font-medium text-[#E5E7EB]">Subtle Film Grain &amp; Vignette</div>
+            <div className="text-[11px] text-[#6B7280]">
+              Adds a cohesive documentary vignette over flat stock photos
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            checked={Boolean(subtitles.filmGrainVignette)}
+            onChange={(e) => update({ filmGrainVignette: e.target.checked })}
+            className="w-4 h-4 accent-[#E85D2A] rounded shrink-0"
+          />
+        </label>
       </div>
     </div>
   );

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Activity, Check, Copy, Loader2, Terminal, Trash2, X } from 'lucide-react';
 import type { DebugLogEntry } from '../types/video';
 import { parseJsonResponse } from '../utils/apiClient';
@@ -31,6 +31,20 @@ export function DebugLogDrawer({
   const [testing, setTesting] = useState(false);
   const [health, setHealth] = useState<HealthCheckResult | null>(null);
   const [copied, setCopied] = useState(false);
+  const [quota, setQuota] = useState<{ date: string; counts: Record<string, number>; limits: Record<string, number> } | null>(null);
+  const [envHealth, setEnvHealth] = useState<{
+    geminiKeyConfigured: boolean;
+    pexelsKeyConfigured: boolean;
+    unsplashKeyConfigured: boolean;
+    pixabayKeyConfigured: boolean;
+    ffmpegAvailable: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    fetch('/api/diagnostics/quota').then((r) => (r.ok ? r.json() : null)).then((d) => d && setQuota(d)).catch(() => {});
+    fetch('/api/diagnostics/env').then((r) => (r.ok ? r.json() : null)).then((d) => d && setEnvHealth(d)).catch(() => {});
+  }, [open]);
 
   if (!open) return null;
 
@@ -143,6 +157,44 @@ export function DebugLogDrawer({
             </div>
           )}
         </div>
+
+        {/* Environment Health Check & Daily API Quota Dashboard */}
+        {(envHealth || quota) && (
+          <div className="p-4 border-b border-white/[0.08] bg-[#13171F] space-y-3 text-xs">
+            {envHealth && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-medium text-[#9CA3AF]">Environment Health</div>
+                <div className="flex flex-wrap gap-1.5 text-[10px] font-mono">
+                  <span className={envHealth.ffmpegAvailable ? 'px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300' : 'px-2 py-0.5 rounded bg-red-500/15 text-red-300'}>
+                    FFmpeg {envHealth.ffmpegAvailable ? 'OK' : 'Missing'}
+                  </span>
+                  <span className={envHealth.geminiKeyConfigured ? 'px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300' : 'px-2 py-0.5 rounded bg-amber-500/15 text-amber-300'}>
+                    Gemini {envHealth.geminiKeyConfigured ? 'OK' : 'No Key'}
+                  </span>
+                  <span className={envHealth.pexelsKeyConfigured ? 'px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300' : 'px-2 py-0.5 rounded bg-white/[0.06] text-[#9CA3AF]'}>
+                    Pexels {envHealth.pexelsKeyConfigured ? 'OK' : 'Opt'}
+                  </span>
+                  <span className={envHealth.unsplashKeyConfigured ? 'px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300' : 'px-2 py-0.5 rounded bg-white/[0.06] text-[#9CA3AF]'}>
+                    Unsplash {envHealth.unsplashKeyConfigured ? 'OK' : 'Opt'}
+                  </span>
+                </div>
+              </div>
+            )}
+            {quota && (
+              <div className="space-y-1">
+                <div className="text-[11px] font-medium text-[#9CA3AF]">Daily API Quota ({quota.date})</div>
+                <div className="grid grid-cols-2 gap-1.5 text-[10px] font-mono">
+                  {Object.entries(quota.counts).map(([k, v]) => (
+                    <div key={k} className="flex items-center justify-between px-2 py-1 rounded bg-[#0E1013] border border-white/[0.06]">
+                      <span className="capitalize text-[#CBD5E1]">{k}</span>
+                      <span className="text-amber-300">{v}/{quota.limits[k] ?? '∞'}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Live Timestamped Event Stream */}
         <div className="px-4 py-2.5 border-b border-white/[0.06] flex items-center justify-between text-xs">

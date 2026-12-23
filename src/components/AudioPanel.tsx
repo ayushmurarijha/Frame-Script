@@ -1,4 +1,6 @@
-import { type ChangeEvent, useRef } from 'react';
+import { type ChangeEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { suggestPhoneticHints } from '../utils/voiceIntelligence';
+import { AMBIENCE_PRESETS, VOICE_EQ_PRESETS, type LoudnessMetrics } from '../utils/audioMastering';
 import { Loader2, Mic, Music, Play, Square, Upload, UserRound, X } from 'lucide-react';
 import {
   MUSIC_MOOD_OPTIONS,
@@ -23,6 +25,7 @@ interface AudioPanelProps {
   voiceProgressLabel: string;
   voiceError: string | null;
   isPreviewingMusic: boolean;
+  script?: string;
   hasScenes: boolean;
   totalScenes: number;
   missingVoiceCount: number;
@@ -38,6 +41,8 @@ interface AudioPanelProps {
   onToggleMusicPreview: () => void;
   onUploadCustomMusic: (file: File) => void;
   onClearCustomMusic: () => void;
+  onExportAudioOnly?: () => Promise<LoudnessMetrics | null>;
+  onSelectLocalMusicUrl?: (name: string, url: string) => void;
 }
 
 export function AudioPanel({
@@ -47,6 +52,7 @@ export function AudioPanel({
   voiceProgressLabel,
   voiceError,
   isPreviewingMusic,
+  script = '',
   hasScenes,
   totalScenes,
   missingVoiceCount,
@@ -62,10 +68,86 @@ export function AudioPanel({
   onToggleMusicPreview,
   onUploadCustomMusic,
   onClearCustomMusic,
+  onExportAudioOnly,
+  onSelectLocalMusicUrl,
 }: AudioPanelProps) {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const voiceFileRef = useRef<HTMLInputElement | null>(null);
   const avatarFileRef = useRef<HTMLInputElement | null>(null);
+  const [pronDict, setPronDict] = useState<Record<string, string>>({});
+  const [newPronTerm, setNewPronTerm] = useState('');
+  const [newPronSpoken, setNewPronSpoken] = useState('');
+  const [pronTestText, setPronTestText] = useState('');
+  const [isTestingPron, setIsTestingPron] = useState(false);
+  const [pronStatus, setPronStatus] = useState<string | null>(null);
+  const [localTracks, setLocalTracks] = useState<Array<{ name: string; url: string }>>([]);
+  const [isExportingAudio, setIsExportingAudio] = useState(false);
+  const [loudnessMetrics, setLoudnessMetrics] = useState<LoudnessMetrics | null>(null);
+
+  useEffect(() => {
+    fetch('/api/local-music')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (Array.isArray(d?.tracks)) setLocalTracks(d.tracks);
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    fetch('/api/pronunciation')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.entries && typeof d.entries === 'object') setPronDict(d.entries);
+      })
+      .catch(() => {});
+  }, []);
+
+  const phoneticSuggestions = useMemo(
+    () => suggestPhoneticHints(script, pronDict),
+    [script, pronDict],
+  );
+
+  const savePronDict = async (nextDict: Record<string, string>) => {
+    setPronDict(nextDict);
+    try {
+      const resp = await fetch('/api/pronunciation', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ entries: nextDict }),
+      });
+      if (resp.ok) setPronStatus('Saved to pronunciation.json');
+    } catch {
+      setPronStatus('Could not save pronunciation.json');
+    }
+  };
+
+  const handleTestPronunciation = async () => {
+    const sample = (pronTestText || newPronTerm || 'BCCI and IPL').trim();
+    if (!sample || isTestingPron) return;
+    setIsTestingPron(true);
+    setPronStatus(null);
+    try {
+      const resp = await fetch('/api/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: sample,
+          voiceName: audio.voiceName,
+          style: audio.voiceStyle,
+          trimDeadAir: true,
+        }),
+      });
+      const data = (await resp.json()) as { audioBase64?: string; error?: string };
+      if (!resp.ok || !data.audioBase64) throw new Error(data.error || 'Preview failed');
+      const audioEl = new Audio(`data:audio/wav;base64,${data.audioBase64}`);
+      await audioEl.play();
+      setPronStatus(`Played preview for "${sample}"`);
+    } catch (err) {
+      setPronStatus(err instanceof Error ? err.message : 'Preview failed');
+    } finally {
+      setIsTestingPron(false);
+    }
+  };
   const update = (patch: Partial<AudioSettings>) => onChangeAudio({ ...audio, ...patch });
   const updateNarrator = (patch: Partial<NarratorAvatarSettings>) =>
     onChangeNarrator({ ...narrator, ...patch });
@@ -701,6 +783,306 @@ export function AudioPanel({
               </span>
             </div>
           )}
+        </div>
+      </div>
+
+      {/* Mastering, EQ, Ambience, Beat-Sync & Audio-Only Export */}
+      <div className="border-t border-white/[0.08] pt-5 flex flex-col gap-3.5">
+        <div>
+          <h3 className="font-display text-sm font-semibold text-white">Audio Mastering &amp; Mix</h3>
+          <p className="text-[11px] text-[#8B93A1] mt-0.5">
+            Voice EQ, room-tone ambience, beat-synced cuts, chapter moods, and fast audio-only export.
+          </p>
+        </div>
+
+        {/* Voice EQ Presets */}
+        <div>
+          <label htmlFor="voice-eq-preset" className="block text-xs font-medium text-[#9CA3AF] mb-1">
+            Voice EQ Preset (FFmpeg)
+          </label>
+          <select
+            id="voice-eq-preset"
+            value={audio.voiceEqPreset || 'none'}
+            onChange={(e) => update({ voiceEqPreset: e.target.value as AudioSettings['voiceEqPreset'] })}
+            className="w-full px-2.5 py-1.5 text-xs bg-[#0E1013] border border-white/[0.1] rounded-md text-[#F1F3F5]"
+          >
+            {VOICE_EQ_PRESETS.map((eq) => (
+              <option key={eq.id} value={eq.id}>
+                {eq.name} — {eq.description}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {/* Room-Tone / Ambience Layer */}
+        <div>
+          <label htmlFor="ambience-preset" className="block text-xs font-medium text-[#9CA3AF] mb-1">
+            Room-Tone / Ambience Bed (-28 dB)
+          </label>
+          <select
+            id="ambience-preset"
+            value={audio.ambiencePreset || 'none'}
+            onChange={(e) => update({ ambiencePreset: e.target.value as AudioSettings['ambiencePreset'] })}
+            className="w-full px-2.5 py-1.5 text-xs bg-[#0E1013] border border-white/[0.1] rounded-md text-[#F1F3F5]"
+          >
+            {AMBIENCE_PRESETS.map((amb) => (
+              <option key={amb.id} value={amb.id}>
+                {amb.name} — {amb.description}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {/* Silence-Between-Scenes Slider */}
+        <div className="flex items-center justify-between gap-3">
+          <label htmlFor="silence-gap" className="text-xs text-[#9CA3AF] whitespace-nowrap">
+            Scene Gap
+          </label>
+          <input
+            id="silence-gap"
+            type="range"
+            min={0}
+            max={400}
+            step={20}
+            value={audio.silenceBetweenScenesMs ?? 0}
+            onChange={(e) => update({ silenceBetweenScenesMs: Number(e.target.value) })}
+            className="flex-1"
+          />
+          <span className="text-xs font-mono tabular-nums text-[#E5E7EB] w-12 text-right">
+            {audio.silenceBetweenScenesMs ?? 0}ms
+          </span>
+        </div>
+
+        {/* Beat-Synced Scene Cuts Toggle */}
+        <label className="flex items-center justify-between cursor-pointer">
+          <div>
+            <div className="text-xs font-medium text-[#E5E7EB]">Beat-Synced Scene Cuts (±150ms)</div>
+            <div className="text-[11px] text-[#6B7280]">Nudge scene transitions to land on music BPM beats</div>
+          </div>
+          <input
+            type="checkbox"
+            checked={Boolean(audio.beatSyncCuts)}
+            onChange={(e) => update({ beatSyncCuts: e.target.checked })}
+            className="w-4 h-4 accent-[#E85D2A] rounded"
+          />
+        </label>
+
+        {/* Per-Chapter Music Mood Switching (1.5s Crossfades) */}
+        <label className="flex items-center justify-between cursor-pointer">
+          <div>
+            <div className="text-xs font-medium text-[#E5E7EB]">Per-Chapter Mood Switching</div>
+            <div className="text-[11px] text-[#6B7280]">Auto-crossfade (1.5s) between Act 1, Act 2 &amp; Act 3 moods</div>
+          </div>
+          <input
+            type="checkbox"
+            checked={Boolean(audio.chapterMoodsEnabled)}
+            onChange={(e) =>
+              update({
+                chapterMoodsEnabled: e.target.checked,
+                chapterMoods: audio.chapterMoods || ['suspense', 'upbeat', 'cinematic'],
+              })
+            }
+            className="w-4 h-4 accent-[#E85D2A] rounded"
+          />
+        </label>
+
+        {audio.chapterMoodsEnabled && (
+          <div className="grid grid-cols-3 gap-1.5">
+            {(['Act 1', 'Act 2', 'Act 3'] as const).map((lbl, idx) => {
+              const cur = (audio.chapterMoods || ['suspense', 'upbeat', 'cinematic'])[idx];
+              return (
+                <div key={lbl}>
+                  <div className="text-[10px] text-[#9CA3AF] mb-0.5">{lbl}</div>
+                  <select
+                    value={cur}
+                    onChange={(e) => {
+                      const next: [MusicMood, MusicMood, MusicMood] = [
+                        ...(audio.chapterMoods || ['suspense', 'upbeat', 'cinematic']),
+                      ] as [MusicMood, MusicMood, MusicMood];
+                      next[idx] = e.target.value as MusicMood;
+                      update({ chapterMoods: next });
+                    }}
+                    className="w-full px-1.5 py-1 text-[11px] bg-[#0E1013] border border-white/[0.1] rounded text-[#F1F3F5]"
+                  >
+                    {MUSIC_MOOD_OPTIONS.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Local Music Folder Tracks */}
+        {localTracks.length > 0 && onSelectLocalMusicUrl && (
+          <div className="space-y-1">
+            <div className="text-[11px] text-[#9CA3AF]">Local Music Folder (public/assets/music/)</div>
+            <div className="flex flex-wrap gap-1.5">
+              {localTracks.map((tr) => (
+                <button
+                  key={tr.name}
+                  type="button"
+                  onClick={() => onSelectLocalMusicUrl(tr.name, tr.url)}
+                  className="px-2 py-1 rounded text-[11px] bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] text-[#E5E7EB]"
+                >
+                  {tr.name}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Audio-Only Master Export (.wav) + True-Peak / LUFS Readout */}
+        {onExportAudioOnly && hasScenes && (
+          <div className="space-y-2 pt-1">
+            <button
+              type="button"
+              disabled={isExportingAudio}
+              onClick={async () => {
+                setIsExportingAudio(true);
+                try {
+                  const m = await onExportAudioOnly();
+                  if (m) setLoudnessMetrics(m);
+                } finally {
+                  setIsExportingAudio(false);
+                }
+              }}
+              className="w-full py-2 px-3 rounded-md bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.12] disabled:opacity-50 text-xs font-semibold text-white transition-colors"
+            >
+              {isExportingAudio ? 'Mixing Master Audio...' : 'Export Audio-Only Master (.WAV)'}
+            </button>
+
+            {loudnessMetrics && (
+              <div className="p-2.5 rounded-md bg-[#0E1013] border border-white/[0.08] text-[11px] font-mono flex items-center justify-between">
+                <span>
+                  Peak: <strong>{loudnessMetrics.peakDbfs} dBFS</strong> · Est:{' '}
+                  <strong>{loudnessMetrics.estimatedLufs} LUFS</strong>
+                </span>
+                <span
+                  className={
+                    loudnessMetrics.isClipping
+                      ? 'text-red-300 font-semibold'
+                      : loudnessMetrics.status === 'Quiet'
+                        ? 'text-amber-300'
+                        : 'text-emerald-400 font-semibold'
+                  }
+                >
+                  {loudnessMetrics.status}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* In-App Pronunciation Dictionary, Test Preview & Auto-Suggester */}
+      <div className="border-t border-white/[0.08] pt-5 flex flex-col gap-3">
+        <div>
+          <h3 className="font-display text-sm font-semibold text-white">Pronunciation Dictionary</h3>
+          <p className="text-[11px] text-[#8B93A1] mt-0.5">
+            Edit <code className="text-[#CBD5E1]">pronunciation.json</code> directly and test-play any word.
+          </p>
+        </div>
+
+        {/* Pronunciation Test Button */}
+        <div className="flex gap-1.5">
+          <input
+            type="text"
+            value={pronTestText}
+            onChange={(e) => setPronTestText(e.target.value)}
+            placeholder="Test word or line (e.g. JioStar BCCI)"
+            className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-[#0E1013] border border-white/[0.1] rounded-md text-[#F1F3F5]"
+          />
+          <button
+            type="button"
+            onClick={() => void handleTestPronunciation()}
+            disabled={isTestingPron}
+            className="px-2.5 py-1.5 rounded-md bg-[#E85D2A] hover:bg-[#D45020] disabled:opacity-50 text-xs font-medium text-white shrink-0"
+          >
+            {isTestingPron ? 'Testing...' : 'Test Voice'}
+          </button>
+        </div>
+
+        {/* Phonetic Hint Auto-Suggester */}
+        {phoneticSuggestions.length > 0 && (
+          <div className="rounded-md border border-amber-500/25 bg-amber-500/10 p-2.5 space-y-1.5">
+            <div className="text-[11px] font-medium text-amber-200">
+              Suggested Pronunciation Hints ({phoneticSuggestions.length})
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {phoneticSuggestions.slice(0, 6).map((s) => (
+                <button
+                  key={s.term}
+                  type="button"
+                  onClick={() => void savePronDict({ ...pronDict, [s.term]: s.suggestedSpoken })}
+                  className="px-2 py-0.5 rounded bg-[#0E1013] border border-amber-500/30 text-[10px] font-mono text-amber-200 hover:bg-amber-500/20"
+                  title={`Click to add "${s.term}" -> "${s.suggestedSpoken}"`}
+                >
+                  + {s.term} → {s.suggestedSpoken}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Add new entry */}
+        <div className="grid grid-cols-5 gap-1.5">
+          <input
+            type="text"
+            value={newPronTerm}
+            onChange={(e) => setNewPronTerm(e.target.value)}
+            placeholder="Term (e.g. CCI)"
+            className="col-span-2 px-2 py-1.5 text-xs bg-[#0E1013] border border-white/[0.1] rounded-md text-[#F1F3F5]"
+          />
+          <input
+            type="text"
+            value={newPronSpoken}
+            onChange={(e) => setNewPronSpoken(e.target.value)}
+            placeholder="Spoken (C C I)"
+            className="col-span-2 px-2 py-1.5 text-xs bg-[#0E1013] border border-white/[0.1] rounded-md text-[#F1F3F5]"
+          />
+          <button
+            type="button"
+            onClick={() => {
+              if (!newPronTerm.trim() || !newPronSpoken.trim()) return;
+              void savePronDict({ ...pronDict, [newPronTerm.trim()]: newPronSpoken.trim() });
+              setNewPronTerm('');
+              setNewPronSpoken('');
+            }}
+            className="px-2 py-1.5 rounded-md bg-white/[0.08] hover:bg-white/[0.16] text-xs font-medium text-white"
+          >
+            Add
+          </button>
+        </div>
+
+        {pronStatus && <div className="text-[11px] text-emerald-300">{pronStatus}</div>}
+
+        <div className="max-h-36 overflow-y-auto space-y-1 pr-1">
+          {Object.entries(pronDict).map(([term, spoken]) => (
+            <div
+              key={term}
+              className="flex items-center justify-between gap-2 px-2.5 py-1 rounded bg-[#0E1013] border border-white/[0.06] text-[11px] font-mono"
+            >
+              <span className="text-[#E5E7EB] truncate">
+                {term} → <span className="text-amber-300">{spoken}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = { ...pronDict };
+                  delete next[term];
+                  void savePronDict(next);
+                }}
+                className="text-[#6B7280] hover:text-red-400 shrink-0"
+                aria-label={`Remove ${term}`}
+              >
+                ×
+              </button>
+            </div>
+          ))}
         </div>
       </div>
     </div>

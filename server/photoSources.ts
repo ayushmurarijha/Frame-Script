@@ -284,3 +284,97 @@ export async function fetchExternalPhotos(
   });
   return all;
 }
+
+
+export interface ExternalVideoClip {
+  provider: 'pexels' | 'pixabay';
+  videoUrl: string;
+  posterUrl: string;
+  durationSec: number;
+  width: number;
+  height: number;
+  credit: string;
+}
+
+/**
+ * Fetches 4-6s looping muted MP4 stock video B-roll from Pexels/Pixabay when API keys are set.
+ */
+export async function fetchExternalVideoBroll(
+  query: string,
+  env: ProviderEnv,
+  options: { fetchImpl?: typeof fetch; timeoutMs?: number } = {},
+): Promise<ExternalVideoClip[]> {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const timeoutMs = options.timeoutMs ?? 6000;
+  const q = query.trim();
+  if (!q || env.EXTRA_PHOTO_SOURCES === '0') return [];
+
+  const getJson = async (url: string, headers: Record<string, string> = {}): Promise<unknown> => {
+    const res = await fetchImpl(url, {
+      headers: { 'User-Agent': UA, Accept: 'application/json', ...headers },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  };
+
+  const out: ExternalVideoClip[] = [];
+  if (env.PEXELS_API_KEY) {
+    try {
+      const u = new URL('https://api.pexels.com/videos/search');
+      u.searchParams.set('query', q);
+      u.searchParams.set('per_page', '5');
+      u.searchParams.set('orientation', 'landscape');
+      const data = (await getJson(u.toString(), { Authorization: env.PEXELS_API_KEY })) as Json;
+      for (const v of asArray(data?.videos)) {
+        const files = asArray(v.video_files);
+        const hd =
+          files.find((f) => str(f.file_type) === 'video/mp4' && num(f.width) >= 1280 && num(f.width) <= 1920) ||
+          files.find((f) => str(f.file_type) === 'video/mp4');
+        const link = str(hd?.link);
+        if (!link) continue;
+        const userObj = (v.user ?? {}) as Json;
+        out.push({
+          provider: 'pexels',
+          videoUrl: link,
+          posterUrl: str(v.image),
+          durationSec: Math.max(3, Math.min(12, num(v.duration) || 5)),
+          width: num(hd?.width) || 1280,
+          height: num(hd?.height) || 720,
+          credit: `Pexels Video · ${str(userObj.name)}`.trim(),
+        });
+      }
+    } catch {
+      // ignore video fetch errors
+    }
+  }
+
+  if (out.length === 0 && env.PIXABAY_API_KEY) {
+    try {
+      const u = new URL('https://pixabay.com/api/videos/');
+      u.searchParams.set('key', env.PIXABAY_API_KEY);
+      u.searchParams.set('q', q);
+      u.searchParams.set('per_page', '5');
+      const data = (await getJson(u.toString())) as Json;
+      for (const h of asArray(data?.hits)) {
+        const vids = (h.videos ?? {}) as Json;
+        const med = (vids.medium ?? vids.small ?? {}) as Json;
+        const link = str(med.url);
+        if (!link) continue;
+        out.push({
+          provider: 'pixabay',
+          videoUrl: link,
+          posterUrl: '',
+          durationSec: Math.max(3, Math.min(12, num(h.duration) || 5)),
+          width: num(med.width) || 1280,
+          height: num(med.height) || 720,
+          credit: `Pixabay Video · ${str(h.user)}`.trim(),
+        });
+      }
+    } catch {
+      // ignore video fetch errors
+    }
+  }
+
+  return out;
+}

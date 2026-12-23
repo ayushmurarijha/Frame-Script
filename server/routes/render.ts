@@ -1,0 +1,149 @@
+import express, { type Express } from 'express';
+import {
+  appendSceneFrames,
+  cleanupRenderJob,
+  encodeSceneSegment,
+  finalizeRenderJob,
+  getRenderedMp4Path,
+  initRenderJob,
+  isValidJobId,
+  saveJobMasterAudio,
+} from '../ffmpegPipeline.ts';
+import { clampInt } from '../security.ts';
+import { logStructuredError } from '../opsTelemetry.ts';
+
+export function registerRenderRoutes(app: Express): void {
+  app.post('/api/render/init', (req, res) => {
+    try {
+      const { width = 1920, height = 1080, fps = 24, quality } = req.body as {
+        width?: number;
+        height?: number;
+        fps?: number;
+        quality?: string;
+      };
+      const meta = initRenderJob({
+        width: clampInt(width, 360, 3840, 1920),
+        height: clampInt(height, 360, 3840, 1080),
+        fps: clampInt(fps, 12, 60, 24),
+        quality,
+      });
+      res.json({
+        jobId: meta.jobId,
+        width: meta.width,
+        height: meta.height,
+        fps: meta.fps,
+        quality: meta.quality,
+      });
+    } catch (err) {
+      logStructuredError('render.init', err);
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to initialize FFmpeg render job.',
+      });
+    }
+  });
+
+  app.post('/api/render/scene-frames', (req, res) => {
+    try {
+      const { jobId, sceneIndex, startFrameIndex = 0, frames } = req.body as {
+        jobId?: string;
+        sceneIndex?: number;
+        startFrameIndex?: number;
+        frames?: string[];
+      };
+      if (!jobId || typeof sceneIndex !== 'number' || !Array.isArray(frames)) {
+        return res.status(400).json({ error: 'Missing jobId, sceneIndex, or frames.' });
+      }
+      const out = appendSceneFrames({
+        jobId,
+        sceneIndex,
+        startFrameIndex,
+        framesDataUrls: frames,
+      });
+      res.json(out);
+    } catch (err) {
+      logStructuredError('render.scene-frames', err);
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to store scene frames.',
+      });
+    }
+  });
+
+  app.post('/api/render/encode-scene', async (req, res) => {
+    try {
+      const { jobId, sceneIndex } = req.body as { jobId?: string; sceneIndex?: number };
+      if (!jobId || typeof sceneIndex !== 'number') {
+        return res.status(400).json({ error: 'Missing jobId or sceneIndex.' });
+      }
+      const result = await encodeSceneSegment({ jobId, sceneIndex });
+      res.json(result);
+    } catch (err) {
+      logStructuredError('render.encode-scene', err);
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'FFmpeg failed while encoding scene segment.',
+      });
+    }
+  });
+
+  app.post(
+    '/api/render/audio/:jobId',
+    express.raw({ type: 'application/octet-stream', limit: '100mb' }),
+    (req, res) => {
+      try {
+        const jobId = String(req.params.jobId || '');
+        if (!isValidJobId(jobId)) {
+          return res.status(400).json({ error: 'Invalid render job ID.' });
+        }
+        const append = req.query.append === '1' || req.query.append === 'true';
+        const rawOffset = req.query.offset;
+        const offsetByte =
+          typeof rawOffset === 'string' && /^\d+$/.test(rawOffset)
+            ? Number(rawOffset)
+            : undefined;
+        const wavBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || []);
+        const out = saveJobMasterAudio(jobId, wavBuffer, append, offsetByte);
+        res.json(out);
+      } catch (err) {
+        logStructuredError('render.audio', err);
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Failed to store master audio track.',
+        });
+      }
+    },
+  );
+
+  app.post('/api/render/finalize', async (req, res) => {
+    try {
+      const { jobId, sceneCount, voiceEqPreset } = req.body as {
+        jobId?: string;
+        sceneCount?: number;
+        voiceEqPreset?: 'none' | 'podcast-warmth' | 'crisp-documentary' | 'broadcast-punch';
+      };
+      if (!jobId || typeof sceneCount !== 'number') {
+        return res.status(400).json({ error: 'Missing jobId or sceneCount.' });
+      }
+      const result = await finalizeRenderJob({ jobId, sceneCount, voiceEqPreset });
+      res.json(result);
+    } catch (err) {
+      logStructuredError('render.finalize', err);
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'FFmpeg failed while finalizing MP4.',
+      });
+    }
+  });
+
+  app.get('/api/render/file/:jobId', (req, res) => {
+    const jobId = String(req.params.jobId || '');
+    const filePath = getRenderedMp4Path(jobId);
+    if (!filePath) {
+      return res.status(404).json({ error: 'Rendered MP4 file not found or expired.' });
+    }
+    res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Cache-Control', 'no-store');
+    res.sendFile(filePath);
+  });
+
+  app.delete('/api/render/:jobId', (req, res) => {
+    cleanupRenderJob(String(req.params.jobId || ''));
+    res.json({ ok: true });
+  });
+}

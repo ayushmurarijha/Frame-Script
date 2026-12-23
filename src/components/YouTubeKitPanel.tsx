@@ -1,4 +1,12 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
+import {
+  analyzeTitleCtr,
+  buildAttributionCreditsBlock,
+  extractTopShortClips,
+  generateCommunityPoll,
+  generatePinnedComments,
+  repurposeScriptToSocial,
+} from '../utils/distributionTools';
 import { Check, Copy, Image as ImageIcon, Loader2, RefreshCw, Sparkles } from 'lucide-react';
 import type { SceneItem, VisualStylePresetId, YouTubeKitResult } from '../types/video';
 import { parseJsonResponse } from '../utils/apiClient';
@@ -15,6 +23,9 @@ interface YouTubeKitPanelProps {
   youtubeKit: YouTubeKitResult | null;
   onChangeYoutubeKit: (next: YouTubeKitResult) => void;
   onApplyTitle: (newTitle: string) => void;
+  onSpinOffClip?: (sceneIds: string[], label: string) => void;
+  onAppendOutroScene?: () => void;
+  onSaveSelectedAsOutro?: () => void;
   onLog?: (stage: string, message: string, level?: 'info' | 'success' | 'warn' | 'error') => void;
 }
 
@@ -28,6 +39,9 @@ export function YouTubeKitPanel({
   youtubeKit,
   onChangeYoutubeKit,
   onApplyTitle,
+  onSpinOffClip,
+  onAppendOutroScene,
+  onSaveSelectedAsOutro,
   onLog,
 }: YouTubeKitPanelProps) {
   const [isGenerating, setIsGenerating] = useState(false);
@@ -36,6 +50,11 @@ export function YouTubeKitPanel({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const sourcesBlock = buildSourcesBlock(scenes);
   const unsourced = findUnsourcedNumbers(scenes);
+  const shortClips = useMemo(() => extractTopShortClips(scenes, 3), [scenes]);
+  const pinnedComments = useMemo(() => generatePinnedComments(title, script), [title, script]);
+  const communityPoll = useMemo(() => generateCommunityPoll(title, script), [title, script]);
+  const attributionCredits = useMemo(() => buildAttributionCreditsBlock(scenes), [scenes]);
+  const socialPack = useMemo(() => repurposeScriptToSocial(title, script), [title, script]);
 
   const handleCopy = async (key: string, text: string) => {
     try {
@@ -205,7 +224,26 @@ export function YouTubeKitPanel({
                     className="flex-1 min-w-0 text-left text-xs font-medium text-[#E5E7EB] hover:text-white transition-colors"
                     title="Click to apply as project title"
                   >
-                    {opt}
+                    <div>{opt}</div>
+                    {(() => {
+                      const ctr = analyzeTitleCtr(opt);
+                      return (
+                        <div className="mt-1 flex items-center gap-2 text-[10px] font-mono">
+                          <span
+                            className={
+                              ctr.verdict === 'Strong'
+                                ? 'text-emerald-400'
+                                : ctr.verdict === 'Good'
+                                  ? 'text-sky-300'
+                                  : 'text-amber-300'
+                            }
+                          >
+                            CTR {ctr.score}/100 ({ctr.verdict})
+                          </span>
+                          <span className="text-[#6B7280]">{ctr.length} chars</span>
+                        </div>
+                      );
+                    })()}
                   </button>
                   <button
                     type="button"
@@ -363,6 +401,157 @@ export function YouTubeKitPanel({
           </div>
         </div>
       )}
+
+      {/* Distribution & Growth Suite */}
+      <div className="border-t border-white/[0.08] pt-4 flex flex-col gap-4">
+        {/* 1. Multi-Short Auto-Extractor */}
+        {shortClips.length > 0 && (
+          <div className="space-y-2">
+            <div className="text-xs font-medium text-[#E5E7EB]">Top 3 Auto-Extracted Shorts (30–50s)</div>
+            <div className="space-y-1.5">
+              {shortClips.map((clip) => (
+                <div key={clip.id} className="p-2.5 rounded-md bg-[#101318] border border-white/[0.08] space-y-1">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-medium text-white">{clip.label}</span>
+                    <span className="font-mono text-emerald-400">{clip.durationSec}s · Score {clip.score}</span>
+                  </div>
+                  <div className="text-[11px] text-[#9CA3AF] truncate">{clip.hookSnippet}</div>
+                  {onSpinOffClip && (
+                    <button
+                      type="button"
+                      onClick={() => onSpinOffClip(clip.sceneIds, clip.label)}
+                      className="mt-1 px-2 py-0.5 rounded text-[10px] font-medium bg-[#E85D2A]/20 hover:bg-[#E85D2A]/35 text-amber-200 border border-[#E85D2A]/40"
+                    >
+                      Spin Off as 9:16 Short
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* 10. Custom Outro / CTA Template Scene */}
+        {(onAppendOutroScene || onSaveSelectedAsOutro) && (
+          <div className="p-3 rounded-md bg-[#101318] border border-white/[0.08] space-y-2">
+            <div className="text-xs font-medium text-[#E5E7EB]">Reusable Outro / CTA Scene (8s)</div>
+            <div className="flex gap-2">
+              {onAppendOutroScene && (
+                <button
+                  type="button"
+                  onClick={onAppendOutroScene}
+                  className="flex-1 py-1.5 px-2.5 rounded bg-white/[0.08] hover:bg-white/[0.15] text-xs font-medium text-white"
+                >
+                  + Append Outro Scene
+                </button>
+              )}
+              {onSaveSelectedAsOutro && scenes.length > 0 && (
+                <button
+                  type="button"
+                  onClick={onSaveSelectedAsOutro}
+                  className="py-1.5 px-2.5 rounded bg-white/[0.05] hover:bg-white/[0.12] text-xs text-[#D1D5DB]"
+                >
+                  Save Current as Outro
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* 8. Automatic Attribution Credits Block */}
+        {attributionCredits && (
+          <div className="p-3 rounded-md bg-[#101318] border border-white/[0.08] space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-[#E5E7EB]">Photo Attribution Credits</span>
+              <button
+                type="button"
+                onClick={() => void handleCopy('credits', attributionCredits)}
+                className="text-[11px] text-[#F59E0B] hover:text-[#FBBF24]"
+              >
+                {copiedKey === 'credits' ? 'Copied' : 'Copy Credits'}
+              </button>
+            </div>
+            <pre className="text-[10px] font-mono text-[#9CA3AF] whitespace-pre-wrap max-h-24 overflow-y-auto">
+              {attributionCredits}
+            </pre>
+          </div>
+        )}
+
+        {/* 3. Pinned Comment Generator */}
+        <div className="p-3 rounded-md bg-[#101318] border border-white/[0.08] space-y-2">
+          <div className="text-xs font-medium text-[#E5E7EB]">Pinned Comment Ideas</div>
+          <div className="space-y-1.5">
+            {pinnedComments.map((c, idx) => (
+              <div key={idx} className="flex items-start justify-between gap-2 text-[11px] text-[#D1D5DB]">
+                <span>{c}</span>
+                <button
+                  type="button"
+                  onClick={() => void handleCopy(`pin-${idx}`, c)}
+                  className="text-[#F59E0B] shrink-0"
+                >
+                  {copiedKey === `pin-${idx}` ? '✓' : 'Copy'}
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* 5. Community Post / Poll Generator */}
+        <div className="p-3 rounded-md bg-[#101318] border border-white/[0.08] space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-[#E5E7EB]">Upload-Day Community Poll</span>
+            <button
+              type="button"
+              onClick={() =>
+                void handleCopy(
+                  'poll',
+                  `${communityPoll.question}
+${communityPoll.options.map((o, i) => `${i + 1}. ${o}`).join("\n")}`,
+                )
+              }
+              className="text-[11px] text-[#F59E0B]"
+            >
+              {copiedKey === 'poll' ? 'Copied' : 'Copy Poll'}
+            </button>
+          </div>
+          <div className="text-[11px] text-[#D1D5DB]">{communityPoll.question}</div>
+          <ul className="text-[10px] text-[#9CA3AF] list-disc pl-4">
+            {communityPoll.options.map((o) => (
+              <li key={o}>{o}</li>
+            ))}
+          </ul>
+        </div>
+
+        {/* 9. LinkedIn / X Thread Repurposer */}
+        <div className="p-3 rounded-md bg-[#101318] border border-white/[0.08] space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-[#E5E7EB]">Repurpose: X Thread &amp; LinkedIn</span>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => void handleCopy('xthread', socialPack.xThread.join("\n\n---\n\n"))}
+                className="text-[11px] text-[#F59E0B]"
+              >
+                {copiedKey === 'xthread' ? 'Copied X' : 'Copy 6-Post X'}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void handleCopy(
+                    'linkedin',
+                    socialPack.linkedInCarousel.map((s) => `Slide ${s.slide}: ${s.heading}
+${s.body}`).join("\n\n"),
+                  )
+                }
+                className="text-[11px] text-sky-300"
+              >
+                {copiedKey === 'linkedin' ? 'Copied LI' : 'Copy LinkedIn'}
+              </button>
+            </div>
+          </div>
+          <div className="text-[10px] text-[#9CA3AF] line-clamp-3">{socialPack.xThread[0]}</div>
+        </div>
+      </div>
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import { type ChangeEvent, useEffect, useRef, useState } from 'react';
 import { Loader2, Mic, Plus, RefreshCw, Search, Sparkles, Trash2, Upload, User } from 'lucide-react';
 import { inferStoryMotionConfig } from '../engine/storyMotionRenderer';
+import { VOICE_OPTIONS } from '../data/sampleScripts';
 import { parseJsonResponse } from '../utils/apiClient';
 import type {
   AspectRatio,
@@ -30,6 +31,10 @@ interface SceneInspectorProps {
   customStylePrompt: string;
   onUpdateScene: (sceneId: string, updater: (prev: SceneItem) => SceneItem) => void;
   onRegenerateVoice: (sceneId: string) => void;
+  onSelectVoiceTake?: (sceneId: string, takeId: string) => void;
+  onRecordOwnVoice?: (sceneId: string, blob: Blob) => void;
+  onSplitScene?: (sceneId: string, cursorPos?: number) => void;
+  onMergeWithNext?: (sceneId: string) => void;
   onLog?: (stage: string, message: string, level?: 'info' | 'success' | 'warn' | 'error') => void;
 }
 
@@ -106,7 +111,13 @@ const STORY_TEMPLATES: Array<{ id: StoryMotionTemplate; label: string }> = [
   { id: 'parallax-diorama', label: '2.5D Moving World' },
   { id: 'journey-map', label: 'Animated Journey Map' },
   { id: 'growth-curve', label: 'Live Growth Curve' },
+  { id: 'bar-line-chart', label: 'Animated Bar & Line Chart' },
+  { id: 'pie-donut', label: 'Pie / Donut Breakdown' },
   { id: 'timeline-reel', label: 'Scrolling Timeline Reel' },
+  { id: 'news-clipping', label: 'Newspaper Headline Clipping' },
+  { id: 'before-after-wipe', label: 'Before vs After Wipe' },
+  { id: 'social-quote', label: 'Social / Tweet Quote Card' },
+  { id: 'bullet-reveal', label: 'Animated Bullet-List Reveal' },
   { id: 'kinetic-beats', label: 'Kinetic Story Beats' },
   { id: 'versus-clash', label: 'Split Showdown (VS)' },
   { id: 'photo-collage-drift', label: 'Multi-Photo Drift' },
@@ -131,6 +142,10 @@ export function SceneInspector({
   customStylePrompt,
   onUpdateScene,
   onRegenerateVoice,
+  onSelectVoiceTake,
+  onRecordOwnVoice,
+  onSplitScene,
+  onMergeWithNext,
   onLog,
 }: SceneInspectorProps) {
   const [searchQuery, setSearchQuery] = useState('');
@@ -140,6 +155,36 @@ export function SceneInspector({
   const [visualStatusMsg, setVisualStatusMsg] = useState<string | null>(null);
   const [failedThumbs, setFailedThumbs] = useState<Record<string, boolean>>({});
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const narrationRef = useRef<HTMLTextAreaElement | null>(null);
+  const [isRecordingMic, setIsRecordingMic] = useState(false);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+
+  const toggleMicRecord = async () => {
+    if (!scene || !onRecordOwnVoice) return;
+    if (isRecordingMic && mediaRecorderRef.current) {
+      mediaRecorderRef.current.stop();
+      setIsRecordingMic(false);
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const rec = new MediaRecorder(stream);
+      const chunks: BlobPart[] = [];
+      rec.ondataavailable = (ev) => {
+        if (ev.data.size > 0) chunks.push(ev.data);
+      };
+      rec.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(chunks, { type: rec.mimeType || 'audio/webm' });
+        if (blob.size > 0) onRecordOwnVoice(scene.id, blob);
+      };
+      mediaRecorderRef.current = rec;
+      rec.start();
+      setIsRecordingMic(true);
+    } catch {
+      onLog?.('Mic Record', 'Microphone permission denied or unavailable.', 'error');
+    }
+  };
 
   // Reset search input whenever user selects a different scene
   useEffect(() => {
@@ -446,6 +491,7 @@ export function SceneInspector({
         </div>
         <textarea
           id="scene-narration"
+          ref={narrationRef}
           rows={3}
           value={scene.narration}
           onChange={(e) => {
@@ -460,6 +506,32 @@ export function SceneInspector({
         />
         {scene.audioError && (
           <div className="mt-1.5 text-[11px] text-red-300">{scene.audioError}</div>
+        )}
+
+        {/* Manual Split Scene & Merge with Next */}
+        {(onSplitScene || onMergeWithNext) && (
+          <div className="mt-2 flex items-center gap-1.5">
+            {onSplitScene && (
+              <button
+                type="button"
+                onClick={() => onSplitScene(scene.id, narrationRef.current?.selectionStart ?? undefined)}
+                className="flex-1 py-1.5 px-2.5 rounded-md border border-white/[0.1] bg-[#191D24] hover:bg-[#252B36] text-xs font-medium text-[#E5E7EB] transition-colors"
+                title="Split this scene at cursor position or midpoint sentence"
+              >
+                Split Scene
+              </button>
+            )}
+            {onMergeWithNext && sceneIndex < totalScenes - 1 && (
+              <button
+                type="button"
+                onClick={() => onMergeWithNext(scene.id)}
+                className="flex-1 py-1.5 px-2.5 rounded-md border border-white/[0.1] bg-[#191D24] hover:bg-[#252B36] text-xs font-medium text-[#E5E7EB] transition-colors"
+                title="Merge this scene with the next scene"
+              >
+                Merge with Next
+              </button>
+            )}
+          </div>
         )}
 
         <div className="mt-3 flex items-center justify-between gap-3">
@@ -485,6 +557,158 @@ export function SceneInspector({
             {scene.duration.toFixed(1)}s
           </span>
         </div>
+
+        {/* Per-Scene Speaking Speed Slider */}
+        <div className="mt-2.5 flex items-center justify-between gap-3">
+          <label htmlFor="scene-speed" className="text-xs text-[#9CA3AF] whitespace-nowrap">
+            Voice Speed
+          </label>
+          <input
+            id="scene-speed"
+            type="range"
+            min={0.85}
+            max={1.25}
+            step={0.01}
+            value={scene.speechRate ?? 1.0}
+            onChange={(e) =>
+              onUpdateScene(scene.id, (prev) => ({
+                ...prev,
+                speechRate: Number(e.target.value),
+              }))
+            }
+            className="flex-1"
+          />
+          <span className="text-xs font-mono tabular-nums text-[#E5E7EB] w-10 text-right">
+            {(scene.speechRate ?? 1.0).toFixed(2)}x
+          </span>
+        </div>
+
+        {/* Multi-Speaker Override + Mic Record Override */}
+        <div className="mt-3 grid grid-cols-2 gap-2">
+          <div>
+            <label htmlFor="scene-speaker" className="block text-[11px] text-[#9CA3AF] mb-1">
+              Speaker Voice
+            </label>
+            <select
+              id="scene-speaker"
+              value={scene.voiceNameOverride || ''}
+              onChange={(e) =>
+                onUpdateScene(scene.id, (prev) => ({
+                  ...prev,
+                  voiceNameOverride: (e.target.value || undefined) as SceneItem['voiceNameOverride'],
+                }))
+              }
+              className="w-full px-2 py-1.5 text-xs bg-[#0E1013] border border-white/[0.1] rounded-md text-[#F1F3F5]"
+            >
+              <option value="">Project Default</option>
+              {VOICE_OPTIONS.map((v) => (
+                <option key={v.id} value={v.id}>
+                  {v.name} ({v.tone})
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="flex flex-col justify-end">
+            {onRecordOwnVoice && (
+              <button
+                type="button"
+                onClick={() => void toggleMicRecord()}
+                className={`w-full py-1.5 px-2.5 rounded-md text-xs font-medium border transition-colors ${
+                  isRecordingMic
+                    ? 'bg-red-500/20 border-red-500 text-red-200 animate-pulse'
+                    : 'bg-[#191D24] border-white/[0.12] text-[#E5E7EB] hover:bg-[#252B36]'
+                }`}
+              >
+                {isRecordingMic ? 'Stop Mic Recording' : 'Record Own Voice'}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Voiceover Take History (last 3 takes) */}
+        {scene.voiceTakes && scene.voiceTakes.length > 1 && onSelectVoiceTake && (
+          <div className="mt-2.5 flex items-center gap-1.5 flex-wrap">
+            <span className="text-[11px] text-[#9CA3AF]">Takes:</span>
+            {scene.voiceTakes.map((tk, idx) => (
+              <button
+                key={tk.id}
+                type="button"
+                onClick={() => onSelectVoiceTake(scene.id, tk.id)}
+                className={`px-2 py-0.5 rounded text-[11px] font-mono border ${
+                  scene.audioBase64 === tk.audioBase64
+                    ? 'border-[#E85D2A] bg-[#E85D2A]/20 text-white'
+                    : 'border-white/[0.1] bg-[#0E1013] text-[#9CA3AF] hover:text-white'
+                }`}
+              >
+                Take {idx + 1} ({tk.duration.toFixed(1)}s)
+              </button>
+            ))}
+          </div>
+        )}
+        <p className="mt-1.5 text-[10px] text-[#6B7280]">
+          Tip: Use <code className="text-[#9CA3AF]">[pause 0.5s]</code> or <code className="text-[#9CA3AF]">*emphasis*</code> inline in narration.
+        </p>
+
+        {/* Word-Timing Nudge Editor (+/-100ms per word) */}
+        {scene.wordTimings && scene.wordTimings.length > 0 && (
+          <div className="mt-2.5 rounded-md border border-white/[0.08] bg-[#0E1013] p-2 space-y-1.5">
+            <div className="text-[10px] font-medium text-[#9CA3AF]">
+              Word-Timing Nudge (±100ms)
+            </div>
+            <div className="flex flex-wrap gap-1 max-h-24 overflow-y-auto">
+              {scene.wordTimings.slice(0, 20).map((wt, wi) => (
+                <div
+                  key={`${wt.word}-${wi}`}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#181C24] border border-white/[0.08] text-[10px] font-mono text-[#E5E7EB]"
+                >
+                  <button
+                    type="button"
+                    title="Shift word -100ms earlier"
+                    onClick={() =>
+                      onUpdateScene(scene.id, (prev) => ({
+                        ...prev,
+                        wordTimings: (prev.wordTimings || []).map((item, idx) =>
+                          idx === wi
+                            ? {
+                                ...item,
+                                startSec: Math.max(0, Number((item.startSec - 0.1).toFixed(3))),
+                                endSec: Math.max(0.05, Number((item.endSec - 0.1).toFixed(3))),
+                              }
+                            : item,
+                        ),
+                      }))
+                    }
+                    className="text-[#9CA3AF] hover:text-amber-300"
+                  >
+                    −
+                  </button>
+                  <span>{wt.word}</span>
+                  <button
+                    type="button"
+                    title="Shift word +100ms later"
+                    onClick={() =>
+                      onUpdateScene(scene.id, (prev) => ({
+                        ...prev,
+                        wordTimings: (prev.wordTimings || []).map((item, idx) =>
+                          idx === wi
+                            ? {
+                                ...item,
+                                startSec: Number((item.startSec + 0.1).toFixed(3)),
+                                endSec: Number((item.endSec + 0.1).toFixed(3)),
+                              }
+                            : item,
+                        ),
+                      }))
+                    }
+                    className="text-[#9CA3AF] hover:text-emerald-300"
+                  >
+                    +
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Cinematography & Motion Graphics */}
@@ -666,6 +890,38 @@ export function SceneInspector({
               className="w-full px-2.5 py-1.5 text-xs bg-[#0E1013] border border-white/[0.1] rounded-md text-[#F1F3F5] focus:outline-none focus:border-[#E85D2A]"
             />
           </div>
+
+          {(activeStoryMotion.template === 'bar-line-chart' || activeStoryMotion.template === 'pie-donut') && (
+            <div>
+              <label htmlFor="story-chart-data" className="block text-[11px] text-[#9CA3AF] mb-1">
+                Chart Data (JSON or &quot;2021: 20, 2022: 45, 2023: 80&quot;)
+              </label>
+              <input
+                id="story-chart-data"
+                type="text"
+                value={activeStoryMotion.chartData || ''}
+                onChange={(e) => updateStoryMotion({ chartData: e.target.value })}
+                placeholder="e.g. Digital: 58, TV: 42"
+                className="w-full px-2.5 py-1.5 text-xs bg-[#0E1013] border border-white/[0.1] rounded-md text-[#F1F3F5] focus:outline-none focus:border-[#E85D2A]"
+              />
+            </div>
+          )}
+
+          {activeStoryMotion.template === 'social-quote' && (
+            <div>
+              <label htmlFor="story-quote-author" className="block text-[11px] text-[#9CA3AF] mb-1">
+                Quote Author &amp; Handle
+              </label>
+              <input
+                id="story-quote-author"
+                type="text"
+                value={activeStoryMotion.quoteAuthor || ''}
+                onChange={(e) => updateStoryMotion({ quoteAuthor: e.target.value })}
+                placeholder="e.g. Mukesh Ambani · @reliance"
+                className="w-full px-2.5 py-1.5 text-xs bg-[#0E1013] border border-white/[0.1] rounded-md text-[#F1F3F5] focus:outline-none focus:border-[#E85D2A]"
+              />
+            </div>
+          )}
 
           {activeStoryMotion.template === 'journey-map' && (
             <div className="grid grid-cols-2 gap-2.5">

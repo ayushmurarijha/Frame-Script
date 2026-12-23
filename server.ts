@@ -31,8 +31,21 @@ import {
 } from './server/security.ts';
 import { createDistinctPicker } from './server/photoPicker.ts';
 import { parsePhotoYear, scorePhotoQuality } from './server/photoQuality.ts';
-import { EXTERNAL_IMAGE_HOSTS, fetchExternalPhotos } from './server/photoSources.ts';
+import { EXTERNAL_IMAGE_HOSTS, fetchExternalPhotos, fetchExternalVideoBroll } from './server/photoSources.ts';
+import { deduplicateSimilarItems } from './src/utils/visualIntelligence.ts';
+import { parseInlineVoiceTags } from './src/utils/voiceIntelligence.ts';
+import { recordApiCall, logStructuredError } from './server/opsTelemetry.ts';
+import { registerRenderRoutes } from './server/routes/render.ts';
+import { registerMediaRoutes } from './server/routes/media.ts';
+import { registerPronunciationRoutes } from './server/routes/tts.ts';
+import { registerDiagnosticsRoutes } from './server/routes/storyboard.ts';
 import { parseUniversalScript, sanitizeSpokenLine } from './src/utils/scriptParser.ts';
+import {
+  normalizeHinglish,
+  expandBrollQueries,
+  resolveEntityCoreferenceInQuery,
+  STORYBOARD_TONE_PRESETS,
+} from './src/utils/scriptIntelligence.ts';
 import { splitSentences } from './src/utils/sentences.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1059,9 +1072,48 @@ async function fetchExternalScored(query: string): Promise<ScoredPhoto[]> {
 const LOCAL_ENTITIES_DIR = path.join(__dirname, 'public', 'assets', 'entities');
 const LOCAL_ENTITY_EXTS = ['.png', '.jpg', '.jpeg', '.webp', '.svg'] as const;
 
+const LOCAL_ENTITY_ALIASES_FILE = path.join(LOCAL_ENTITIES_DIR, 'entities.json');
+let cachedEntityAliasesMtime = 0;
+let cachedEntityAliases: Record<string, string> = {};
+
+function loadLocalEntityAliases(): Record<string, string> {
+  try {
+    if (!fs.existsSync(LOCAL_ENTITY_ALIASES_FILE)) return cachedEntityAliases;
+    const stat = fs.statSync(LOCAL_ENTITY_ALIASES_FILE);
+    if (stat.mtimeMs !== cachedEntityAliasesMtime) {
+      const parsed = JSON.parse(fs.readFileSync(LOCAL_ENTITY_ALIASES_FILE, 'utf-8'));
+      if (parsed && typeof parsed === 'object') {
+        cachedEntityAliases = parsed as Record<string, string>;
+        cachedEntityAliasesMtime = stat.mtimeMs;
+      }
+    }
+  } catch {
+    // ignore invalid entities.json
+  }
+  return cachedEntityAliases;
+}
+
 function findLocalEntityAsset(query: string): PhotoCandidate | null {
-  const slug = query
-    .toLowerCase()
+  const rawLower = query.trim().toLowerCase();
+  const aliases = loadLocalEntityAliases();
+  const aliasedFile = aliases[rawLower];
+  if (aliasedFile) {
+    const aliasedPath = path.join(LOCAL_ENTITIES_DIR, path.basename(aliasedFile));
+    if (fs.existsSync(aliasedPath)) {
+      const publicUrl = `/assets/entities/${path.basename(aliasedFile)}`;
+      return {
+        url: publicUrl,
+        proxyUrl: publicUrl,
+        thumbProxyUrl: publicUrl,
+        title: query,
+        credit: 'Local Entity Asset',
+        width: 1280,
+        height: 720,
+      };
+    }
+  }
+
+  const slug = rawLower
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '');
   if (!slug) return null;
@@ -1112,7 +1164,7 @@ async function fetchWikimediaPhotos(
       return [] as ScoredPhoto[];
     }),
   ]);
-  const merged = [...wiki, ...extra].sort((a, b) => b.score - a.score).slice(0, limit).map(strip);
+  const merged = deduplicateSimilarItems([...wiki, ...extra].sort((a, b) => b.score - a.score).map(strip)).slice(0, limit);
   photoCache.set(cacheKey, { expires: Date.now() + PHOTO_CACHE_TTL_MS, photos: merged });
   schedulePhotoCacheSave();
   return merged;
@@ -2250,10 +2302,12 @@ function loadPronunciationDict(): Record<string, string> {
 
 /** Cleans Hinglish/English narration before TTS to prevent stumbles and spacing glitches. */
 function normalizeTextForTts(raw: string): string {
-  let t = (raw || '').trim();
+  let t = parseInlineVoiceTags(raw || '').ttsText;
   // Fix missing spaces after punctuation (avoiding decimals like 20.6)
   t = t.replace(/([!?,।])([A-Za-z])/g, '$1 $2');
   t = t.replace(/([A-Za-z])\.([A-Za-z])/g, '$1. $2');
+  // Standardize Romanized Hinglish spellings before TTS
+  t = normalizeHinglish(t).text;
   // Remove accidental consecutive duplicate words (e.g. "value value")
   t = t.replace(/\b([A-Za-z]+)\s+\1\b/gi, '$1');
   // Expand currency symbols
@@ -2671,13 +2725,33 @@ async function createApp() {
     res.json({ ok: true });
   });
 
+  registerDiagnosticsRoutes(app);
+  registerPronunciationRoutes(app, {
+    pronunciationFile: PRONUNCIATION_FILE,
+    loadPronunciationDict,
+    onUpdated: (next, mtimeMs) => {
+      cachedPronDict = next;
+      cachedPronMtime = mtimeMs;
+    },
+  });
+  registerMediaRoutes(app, {
+    rootDir: __dirname,
+    wikiUserAgent: WIKI_USER_AGENT,
+    wikimediaHosts: WIKIMEDIA_HOSTS,
+    fetchWikimediaPhotos,
+  });
+  registerRenderRoutes(app);
+
   // 1. Storyboard generation from user script (supports short reels AND long 30-min scripts via multi-chapter chunking)
   app.post('/api/storyboard', async (req, res) => {
+    recordApiCall('gemini', 1);
     try {
       const {
         script,
         visualMix = 'balanced',
         visualStylePreset = 'auto',
+        tonePreset = 'documentary',
+        beatSheet = [],
         customStylePrompt = '',
         parsedCues = [],
         excludePhotoUrls = [],
@@ -2688,6 +2762,8 @@ async function createApp() {
         script?: string;
         visualMix?: string;
         visualStylePreset?: string;
+        tonePreset?: string;
+        beatSheet?: Array<{ act: number; label?: string; title: string; summary: string }>;
         customStylePrompt?: string;
         parsedCues?: string[];
         excludePhotoUrls?: string[];
@@ -2731,10 +2807,21 @@ async function createApp() {
           ? 'VERTICAL SHORTS/REELS PACING: Cut fast! Keep scenes tight (1 short sentence or punchy clause per scene, ~8-18 words, ~2.2s to 4.5s per scene) so visual momentum stays rapid.'
           : 'Break the provided script section into a complete sequence of tight, punchy video scenes (about 1 scene per 1-2 sentences, ~12-28 words per scene, 3 to 9 seconds each — create as many scenes as needed to cover 100% of this section without summarizing or skipping ANY line).';
 
-      const cueNote =
-        mergedParsedCues.length > 0
-          ? `\nVisual / Stage Directions detected (NEVER include these in "narration" or "subtitleText"; use ONLY to drive brollQuery/storyMotion/stickman): ${mergedParsedCues.slice(0, 60).join(' | ')}`
+      const activeToneObj =
+        STORYBOARD_TONE_PRESETS.find((t) => t.id === tonePreset) || STORYBOARD_TONE_PRESETS[0];
+      const beatSheetNote =
+        Array.isArray(beatSheet) && beatSheet.length > 0
+          ? `\nAPPROVED BEAT-SHEET ARC (align pacing and visual transitions to these approved acts):\n${beatSheet
+              .slice(0, 7)
+              .map((b) => `- Act ${b.act} (${b.label || 'Beat'}): ${b.title} — ${b.summary}`)
+              .join('\n')}`
           : '';
+      const cueNote =
+        (mergedParsedCues.length > 0
+          ? `\nVisual / Stage Directions detected (NEVER include these in "narration" or "subtitleText"; use ONLY to drive brollQuery/storyMotion/stickman): ${mergedParsedCues.slice(0, 60).join(' | ')}`
+          : '') +
+        `\n${activeToneObj.promptGuidance}` +
+        beatSheetNote;
 
       const mixGuidance =
         visualMix === 'motion-story'
@@ -3257,13 +3344,27 @@ Rules:
         ),
       );
 
-      // Pair each primary brollQuery with its Gemini-supplied fallbackBrollQuery so scenes never settle for off-topic hits
-      const brollPairMap = new Map<string, { primary: string; fallback: string }>();
+      // Entity Co-Reference Resolver: resolve pronouns ("he", "the company") in brollQuery back to the active named entity
+      let runningEntity = '';
+      for (const s of mergedScenes) {
+        if (s.celebrityName && s.celebrityName.trim().length > 1) {
+          runningEntity = s.celebrityName.trim();
+        }
+        const resolved = resolveEntityCoreferenceInQuery(s.brollQuery || '', s.narration || '', runningEntity);
+        if (resolved.resolvedQuery) {
+          s.brollQuery = resolved.resolvedQuery;
+        }
+        runningEntity = resolved.nextEntity || runningEntity;
+      }
+
+      // Automatic B-Roll Query Expansion: 2-3 ranked fallback queries (specific -> broad -> metaphorical)
+      const brollPairMap = new Map<string, { primary: string; queries: string[] }>();
       for (const s of mergedScenes) {
         const primary = (s.brollQuery || '').trim();
         const fallback = (s.fallbackBrollQuery || '').trim();
         if (primary.length > 2 && !brollPairMap.has(primary.toLowerCase())) {
-          brollPairMap.set(primary.toLowerCase(), { primary, fallback });
+          const expanded = expandBrollQueries(primary, fallback, s.narration || '');
+          brollPairMap.set(primary.toLowerCase(), { primary, queries: expanded });
         }
       }
       const uniqueBrollPairs = Array.from(brollPairMap.values());
@@ -3288,13 +3389,14 @@ Rules:
         if (i > 0) await new Promise((r) => setTimeout(r, 150));
         const brollSlice = uniqueBrollPairs.slice(i, i + 3);
         await Promise.all(
-          brollSlice.map(async ({ primary, fallback }) => {
+          brollSlice.map(async ({ primary, queries }) => {
             let photos = await fetchWikimediaPhotos(primary, 6, 'broll');
+            const seen = new Set(photos.map((p) => p.url));
 
-            // If primary query returned < 2 verified matches, supplement with Gemini's concrete fallbackBrollQuery
-            if (photos.length < 2 && fallback.length > 2 && fallback.toLowerCase() !== primary.toLowerCase()) {
-              const fbPhotos = await fetchWikimediaPhotos(fallback, 6, 'broll');
-              const seen = new Set(photos.map((p) => p.url));
+            // Chain through expanded fallback queries (broad -> metaphorical) if < 2 matches
+            for (const q of queries.slice(1)) {
+              if (photos.length >= 2) break;
+              const fbPhotos = await fetchWikimediaPhotos(q, 6, 'broll');
               for (const p of fbPhotos) {
                 if (!seen.has(p.url)) {
                   seen.add(p.url);
@@ -3629,48 +3731,9 @@ Rules:
     }
   });
 
-  // 2. Real celebrity portrait & documentary B-roll photo search (Wikipedia + Wikimedia Commons)
-  app.get('/api/celebrity-photos', async (req, res) => {
-    try {
-      const q = String(req.query.q ?? '').trim();
-      const mode = req.query.mode === 'broll' ? 'broll' : 'portrait';
-      if (!q) {
-        return res.status(400).json({ error: 'Search query "q" is required.' });
-      }
-      const photos = await fetchWikimediaPhotos(q, 8, mode);
-      res.json({ query: q, mode, photos });
-    } catch (err) {
-      console.error('Celebrity photo search error:', err);
-      res.status(500).json({ error: 'Failed to search photos.' });
-    }
-  });
-
-  // 3. CORS-safe Wikimedia image proxy for HTML5 Canvas video rendering/export
-  app.get('/api/media/image-proxy', async (req, res) => {
-    try {
-      const targetUrl = String(req.query.url ?? '');
-      const image = await fetchAllowlistedImage(targetUrl, {
-        allowedHosts: [...WIKIMEDIA_HOSTS, ...EXTERNAL_IMAGE_HOSTS],
-        headers: {
-          'User-Agent': WIKI_USER_AGENT,
-          Accept: 'image/webp,image/jpeg,image/png,*/*;q=0.8',
-        },
-      });
-      res.setHeader('Content-Type', image.contentType);
-      res.setHeader('Cache-Control', 'public, max-age=86400');
-      res.setHeader('Access-Control-Allow-Origin', '*');
-      res.send(image.body);
-    } catch (err) {
-      if (err instanceof HttpError) {
-        return res.status(err.status).json({ error: err.message });
-      }
-      console.error('Image proxy error:', err);
-      res.status(502).json({ error: 'Failed to proxy image.' });
-    }
-  });
-
   // 4. Gemini 3.8 TTS Voiceover Generation (single scene)
   app.post('/api/tts', async (req, res) => {
+    recordApiCall('gemini', 1);
     try {
       const {
         text,
@@ -3725,6 +3788,7 @@ Rules:
 
   // 5. Per-scene synchronized voiceover batch generation (exact scene boundaries -> zero subtitle drift)
   app.post('/api/tts/batch', async (req, res) => {
+    recordApiCall('gemini', 1);
     try {
       const {
         segments,
@@ -4458,132 +4522,6 @@ Requirements:
     }
   });
 
-  // 10. Memory-Safe Server FFmpeg Scene-by-Scene MP4 Render Pipeline
-  app.post('/api/render/init', (req, res) => {
-    try {
-      const { width = 1920, height = 1080, fps = 24, quality } = req.body as {
-        width?: number;
-        height?: number;
-        fps?: number;
-        quality?: string;
-      };
-      const meta = initRenderJob({
-        width: clampInt(width, 360, 3840, 1920),
-        height: clampInt(height, 360, 3840, 1080),
-        fps: clampInt(fps, 12, 60, 24),
-        quality,
-      });
-      res.json({
-        jobId: meta.jobId,
-        width: meta.width,
-        height: meta.height,
-        fps: meta.fps,
-        quality: meta.quality,
-      });
-    } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to initialize FFmpeg render job.',
-      });
-    }
-  });
-
-  app.post('/api/render/scene-frames', (req, res) => {
-    try {
-      const { jobId, sceneIndex, startFrameIndex = 0, frames } = req.body as {
-        jobId?: string;
-        sceneIndex?: number;
-        startFrameIndex?: number;
-        frames?: string[];
-      };
-      if (!jobId || typeof sceneIndex !== 'number' || !Array.isArray(frames)) {
-        return res.status(400).json({ error: 'Missing jobId, sceneIndex, or frames.' });
-      }
-      const out = appendSceneFrames({
-        jobId,
-        sceneIndex,
-        startFrameIndex,
-        framesDataUrls: frames,
-      });
-      res.json(out);
-    } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Failed to store scene frames.',
-      });
-    }
-  });
-
-  app.post('/api/render/encode-scene', async (req, res) => {
-    try {
-      const { jobId, sceneIndex } = req.body as { jobId?: string; sceneIndex?: number };
-      if (!jobId || typeof sceneIndex !== 'number') {
-        return res.status(400).json({ error: 'Missing jobId or sceneIndex.' });
-      }
-      const result = await encodeSceneSegment({ jobId, sceneIndex });
-      res.json(result);
-    } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'FFmpeg failed while encoding scene segment.',
-      });
-    }
-  });
-
-  app.post(
-    '/api/render/audio/:jobId',
-    express.raw({ type: 'application/octet-stream', limit: '100mb' }),
-    (req, res) => {
-      try {
-        const jobId = String(req.params.jobId || '');
-        if (!isValidJobId(jobId)) {
-          return res.status(400).json({ error: 'Invalid render job ID.' });
-        }
-        const append = req.query.append === '1' || req.query.append === 'true';
-        const rawOffset = req.query.offset;
-        const offsetByte =
-          typeof rawOffset === 'string' && /^\d+$/.test(rawOffset)
-            ? Number(rawOffset)
-            : undefined;
-        const wavBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || []);
-        const out = saveJobMasterAudio(jobId, wavBuffer, append, offsetByte);
-        res.json(out);
-      } catch (err) {
-        res.status(400).json({
-          error: err instanceof Error ? err.message : 'Failed to store master audio track.',
-        });
-      }
-    },
-  );
-
-  app.post('/api/render/finalize', async (req, res) => {
-    try {
-      const { jobId, sceneCount } = req.body as { jobId?: string; sceneCount?: number };
-      if (!jobId || typeof sceneCount !== 'number') {
-        return res.status(400).json({ error: 'Missing jobId or sceneCount.' });
-      }
-      const result = await finalizeRenderJob({ jobId, sceneCount });
-      res.json(result);
-    } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'FFmpeg failed while finalizing MP4.',
-      });
-    }
-  });
-
-  app.get('/api/render/file/:jobId', (req, res) => {
-    const jobId = String(req.params.jobId || '');
-    const filePath = getRenderedMp4Path(jobId);
-    if (!filePath) {
-      return res.status(404).json({ error: 'Rendered MP4 file not found or expired.' });
-    }
-    res.setHeader('Content-Type', 'video/mp4');
-    res.setHeader('Cache-Control', 'no-store');
-    res.sendFile(filePath);
-  });
-
-  app.delete('/api/render/:jobId', (req, res) => {
-    cleanupRenderJob(String(req.params.jobId || ''));
-    res.json({ ok: true });
-  });
-
   // Guarantee /api/* routes never fall through to Vite/SPA index.html (prevents "Unexpected token '<', <!doctype")
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });
@@ -4616,7 +4554,7 @@ Requirements:
   // Frontend Vite middleware in development, static dist in production
   // Initialize Vite asynchronously so Express binds port 3000 immediately on cold starts
   // without delaying platform readiness checks.
-  let viteServer: Awaited<ReturnType<typeof createViteServer>> | null = null;
+  let viteServer: { middlewares: express.RequestHandler; close: () => Promise<void> } | null = null;
   if (!IS_PRODUCTION) {
     const disableHmr = process.env.DISABLE_HMR === 'true';
     // Loaded only in development so the packaged desktop app does not need Vite installed.
