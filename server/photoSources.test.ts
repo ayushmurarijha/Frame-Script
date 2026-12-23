@@ -41,7 +41,7 @@ test('pexels, pixabay, unsplash, nasa normalise to delivered sizes', () => {
 
 test('providers depend on keys and query, and can be disabled', () => {
   assert.deepEqual(activeProviders({}, 'ipl stadium'), ['openverse']);
-  assert.deepEqual(activeProviders({ PEXELS_API_KEY: 'k', UNSPLASH_ACCESS_KEY: 'u' }, 'isro rocket launch'), ['openverse', 'nasa', 'pexels', 'unsplash']);
+  assert.deepEqual(activeProviders({ PEXELS_API_KEY: 'k', UNSPLASH_ACCESS_KEY: 'u' }, 'isro rocket launch'), ['pexels', 'unsplash', 'nasa']);
   assert.deepEqual(activeProviders({ PEXELS_API_KEY: 'k', EXTRA_PHOTO_SOURCES: '0' }, 'x'), []);
 });
 

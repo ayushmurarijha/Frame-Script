@@ -192,6 +192,7 @@ export interface SceneItem {
   bgTheme: SceneBgTheme;
   cinematicMood?: CinematicMood;
   calloutStat?: string;
+  warnings?: string[];
   transition?: SceneTransition;
   storyMotion?: StoryMotionConfig;
   duration: number; // seconds (updated to exact voiceover duration when TTS generated)

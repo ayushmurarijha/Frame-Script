@@ -141,8 +141,8 @@ async function renderMasterMixWavBytes(params: {
       vSrc.start(cursor, 0, Math.min(buf.duration, dur));
 
       if (musicGain && audioSettings.autoDucking && cursor < fadeOutStart) {
-        const duckVol = audioSettings.musicVolume * 0.42;
-        musicGain.gain.setTargetAtTime(duckVol, cursor, 0.08);
+        const duckVol = audioSettings.musicVolume * 0.30;
+        musicGain.gain.setTargetAtTime(duckVol, cursor, 0.06);
         const recoverAt = Math.min(
           fadeOutStart - 0.05,
           cursor + Math.min(buf.duration, dur) - 0.08,

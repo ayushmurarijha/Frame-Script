@@ -134,7 +134,46 @@ interface PhotoCandidate {
   height: number;
 }
 
+const DISK_CACHE_DIR = path.join(__dirname, '.cache');
+const PHOTO_CACHE_FILE = path.join(DISK_CACHE_DIR, 'photo-cache.json');
+const PHOTO_CACHE_TTL_MS = 1000 * 60 * 60 * 24; // 24 hours on disk
 const photoCache = new Map<string, { expires: number; photos: PhotoCandidate[] }>();
+
+// Load persisted photo cache on startup
+try {
+  if (fs.existsSync(PHOTO_CACHE_FILE)) {
+    const parsed = JSON.parse(fs.readFileSync(PHOTO_CACHE_FILE, 'utf-8')) as Record<
+      string,
+      { expires: number; photos: PhotoCandidate[] }
+    >;
+    const now = Date.now();
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v && typeof v.expires === 'number' && v.expires > now && Array.isArray(v.photos)) {
+        photoCache.set(k, v);
+      }
+    }
+  }
+} catch (err) {
+  console.warn('Could not load disk photo cache:', err);
+}
+
+let photoCacheSaveTimer: ReturnType<typeof setTimeout> | null = null;
+function schedulePhotoCacheSave() {
+  if (photoCacheSaveTimer) return;
+  photoCacheSaveTimer = setTimeout(() => {
+    photoCacheSaveTimer = null;
+    try {
+      fs.mkdirSync(DISK_CACHE_DIR, { recursive: true });
+      const now = Date.now();
+      const entries = Array.from(photoCache.entries())
+        .filter(([, v]) => v.expires > now)
+        .slice(-400);
+      fs.writeFileSync(PHOTO_CACHE_FILE, JSON.stringify(Object.fromEntries(entries)), 'utf-8');
+    } catch (err) {
+      console.warn('Could not save disk photo cache:', err);
+    }
+  }, 1500);
+}
 
 function makeProxyUrl(url: string): string {
   return `/api/media/image-proxy?url=${encodeURIComponent(url)}`;
@@ -980,8 +1019,12 @@ async function fetchExternalScored(query: string): Promise<ScoredPhoto[]> {
       description: p.description,
       query: cleanQuery,
     });
-    const minRequired = rel.coreCount >= 3 ? 2 : rel.coreCount >= 1 ? 1 : 0;
-    if (rel.matchedCoreCount < minRequired || rel.score < 24) continue;
+    const isOpenverse = p.provider === 'openverse';
+    const minRequired = isOpenverse
+      ? Math.max(2, rel.coreCount >= 3 ? 2 : rel.coreCount)
+      : rel.coreCount >= 3 ? 2 : rel.coreCount >= 1 ? 1 : 0;
+    const minScore = isOpenverse ? 42 : 24;
+    if (rel.matchedCoreCount < minRequired || rel.score < minScore) continue;
 
     seen.add(p.url);
     const resScore =
@@ -1013,6 +1056,34 @@ async function fetchExternalScored(query: string): Promise<ScoredPhoto[]> {
  * Best photos for a query. Portraits of named people come from Wikimedia only. B-roll searches
  * Wikimedia and the extra sources together, so a polished modern photo can beat an archival one.
  */
+const LOCAL_ENTITIES_DIR = path.join(__dirname, 'public', 'assets', 'entities');
+const LOCAL_ENTITY_EXTS = ['.png', '.jpg', '.jpeg', '.webp', '.svg'] as const;
+
+function findLocalEntityAsset(query: string): PhotoCandidate | null {
+  const slug = query
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (!slug) return null;
+  for (const ext of LOCAL_ENTITY_EXTS) {
+    const filename = `${slug}${ext}`;
+    const fullPath = path.join(LOCAL_ENTITIES_DIR, filename);
+    if (fs.existsSync(fullPath)) {
+      const publicUrl = `/assets/entities/${filename}`;
+      return {
+        url: publicUrl,
+        proxyUrl: publicUrl,
+        thumbProxyUrl: publicUrl,
+        title: query,
+        credit: 'Local Entity Asset',
+        width: 1280,
+        height: 720,
+      };
+    }
+  }
+  return null;
+}
+
 async function fetchWikimediaPhotos(
   query: string,
   limit = 6,
@@ -1020,6 +1091,11 @@ async function fetchWikimediaPhotos(
 ): Promise<PhotoCandidate[]> {
   const cleanQuery = query.trim();
   if (!cleanQuery) return [];
+
+  const localAsset = findLocalEntityAsset(cleanQuery);
+  if (localAsset) {
+    return [localAsset];
+  }
   const strip = ({ score: _score, ...photo }: ScoredPhoto): PhotoCandidate => photo;
 
   const wikiPromise = fetchWikimediaScored(cleanQuery, Math.max(limit, 10), mode);
@@ -1037,7 +1113,8 @@ async function fetchWikimediaPhotos(
     }),
   ]);
   const merged = [...wiki, ...extra].sort((a, b) => b.score - a.score).slice(0, limit).map(strip);
-  photoCache.set(cacheKey, { expires: Date.now() + 1000 * 60 * 30, photos: merged });
+  photoCache.set(cacheKey, { expires: Date.now() + PHOTO_CACHE_TTL_MS, photos: merged });
+  schedulePhotoCacheSave();
   return merged;
 }
 
@@ -2150,11 +2227,61 @@ async function synthesizeScenesIndividuallyViaLiveApi(params: {
   return Array.from(resultsByIndex.values()).sort((a, b) => a.sceneIndex - b.sceneIndex);
 }
 
+const PRONUNCIATION_FILE = path.join(__dirname, 'pronunciation.json');
+let cachedPronMtime = 0;
+let cachedPronDict: Record<string, string> = {};
+
+function loadPronunciationDict(): Record<string, string> {
+  try {
+    if (!fs.existsSync(PRONUNCIATION_FILE)) return cachedPronDict;
+    const stat = fs.statSync(PRONUNCIATION_FILE);
+    if (stat.mtimeMs !== cachedPronMtime) {
+      const parsed = JSON.parse(fs.readFileSync(PRONUNCIATION_FILE, 'utf-8'));
+      if (parsed && typeof parsed === 'object') {
+        cachedPronDict = parsed as Record<string, string>;
+        cachedPronMtime = stat.mtimeMs;
+      }
+    }
+  } catch (err) {
+    console.warn('Could not load pronunciation.json:', err);
+  }
+  return cachedPronDict;
+}
+
+/** Cleans Hinglish/English narration before TTS to prevent stumbles and spacing glitches. */
+function normalizeTextForTts(raw: string): string {
+  let t = (raw || '').trim();
+  // Fix missing spaces after punctuation (avoiding decimals like 20.6)
+  t = t.replace(/([!?,।])([A-Za-z])/g, '$1 $2');
+  t = t.replace(/([A-Za-z])\.([A-Za-z])/g, '$1. $2');
+  // Remove accidental consecutive duplicate words (e.g. "value value")
+  t = t.replace(/\b([A-Za-z]+)\s+\1\b/gi, '$1');
+  // Expand currency symbols
+  t = t.replace(/₹\s*/g, 'rupees ');
+  // Apply editable pronunciation.json replacements (hot-reloaded on file change)
+  const dict = loadPronunciationDict();
+  for (const [term, spoken] of Object.entries(dict)) {
+    if (!term || typeof spoken !== 'string') continue;
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    t = t.replace(new RegExp(`\\b${escaped}\\b`, 'g'), spoken);
+  }
+  return t.replace(/\s+/g, ' ').trim();
+}
+
+/** Flags likely TTS hallucinations (way too long) or early cutoffs (way too short). */
+function isDurationSuspicious(text: string, durationSec: number): boolean {
+  const words = (text || '').trim().split(/\s+/).filter(Boolean).length;
+  if (words < 5 || !Number.isFinite(durationSec) || durationSec <= 0) return false;
+  const expected = words / 2.6;
+  return durationSec > expected * 1.75 + 1.5 || durationSec < expected * 0.42;
+}
+
 async function synthesizeSpeechWav(params: {
   text: string;
   voiceName: string;
   style: string;
   trimDeadAir?: boolean;
+  bypassCache?: boolean;
 }): Promise<CachedTtsEntry> {
   const allowedVoices = new Set(['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']);
   const safeVoice = allowedVoices.has(params.voiceName) ? params.voiceName : 'Kore';
@@ -2164,9 +2291,11 @@ async function synthesizeSpeechWav(params: {
   const trimTag = trimDeadAir ? 'tight' : 'raw';
 
   const cacheKey = `v5_${trimTag}::${safeVoice}::${safeStyle}::${cleanText}`;
-  const cached = readCachedTts(cacheKey);
-  if (cached) {
-    return cached;
+  if (!params.bypassCache) {
+    const cached = readCachedTts(cacheKey);
+    if (cached) {
+      return cached;
+    }
   }
 
   // Primary path for single-scene voiceover: use the same Gemini 4 Live en-IN voice + real-time transcriptChunks
@@ -2632,8 +2761,8 @@ Rules:
 5. WIKIMEDIA COMMONS B-ROLL DISCIPLINE: Set "brollQuery" to a concrete 2-4 word English Wikimedia entity directly tied to THAT scene (never abstract emotions like "sad man" or "business concept"), plus a simpler 2-word "fallbackBrollQuery" AND an "aiPrompt" (visual scene illustration prompt under the chosen style theme with STRICT instruction: zero text, zero words, zero letters, no watermarks).
 6. Set "photoCaption" to a concise editorial nameplate matching what is shown.
 7. Pick a fitting "cinematicMood" ("golden-epic", "teal-amber", "noir-drama", "vintage-doc", "neon-tech", or "crimson-tension") and varied "transition" ("crossfade", "zoom-cut", "whip-pan", "film-dissolve", "wipe-reveal").
-8. Populate "calloutStat" for numbers, years, quotes, or stat-card scenes (e.g. "1996 · JAMNAGAR", "400M+ USERS", "3X FASTER", or "" when unnecessary).
-9. Populate "storyMotion" thoughtfully for EVERY scene (setting: stadium, industrial, network, space, ocean, or cityscape; 2-5 word headline; 3 short progressive beats).
+8. Populate "calloutStat" for numbers, years, quotes, or stat-card scenes (e.g. "1996 · JAMNAGAR", "400M+ USERS", "3X FASTER", or "" when unnecessary). STRICT NUMBER RULE: Every digit, percentage, currency value, or year placed in "calloutStat", "storyMotion.headline", "storyMotion.metricStart", "storyMotion.metricEnd", or "storyMotion.beats" MUST appear verbatim (or as an exact abbreviation like "20.6 billion" -> "$20.6B") in THAT SAME scene's "narration". Never pull numbers from other scenes, never round differently, and never invent figures from memory. If the scene's narration has no number, leave "calloutStat", "metricStart", and "metricEnd" empty ("").
+9. Populate "storyMotion" thoughtfully for EVERY scene (setting: stadium, industrial, network, space, ocean, or cityscape; 2-5 word headline; 3 short progressive beats). For "versus-clash" or "growth-curve" templates, "metricStart" and "metricEnd" MUST be two distinct values present in that scene's "narration" — never repeat the same label on both sides.
 10. Always fill out the "stickman" object thoughtfully.
 11. Pick smooth cameraMotion ("ken-burns", "zoom-in", "zoom-out", "pan-left", "pan-right") — vary directions across scenes — and estimatedDuration (${aspectRatio === '9:16' ? 'words / 2.8, minimum 2.2s' : 'words / 2.6, minimum 2.8s'}).
 12. Choose the best overall "suggestedMusicMood" and "suggestedVoiceStyle" for this script.`;
@@ -3174,19 +3303,6 @@ Rules:
               }
             }
 
-            // Final fallback: broaden to the first 2 meaningful core tokens if still empty
-            if (photos.length === 0) {
-              const coreTokens = extractCoreSearchTokens(primary).slice(0, 2);
-              const shorter = coreTokens.join(' ');
-              if (
-                shorter.length > 2 &&
-                shorter.toLowerCase() !== primary.toLowerCase() &&
-                shorter.toLowerCase() !== fallback.toLowerCase()
-              ) {
-                photos = await fetchWikimediaPhotos(shorter, 6, 'broll');
-              }
-            }
-
             brollPhotoMap.set(primary.toLowerCase(), photos.slice(0, 6));
           }),
         );
@@ -3216,10 +3332,28 @@ Rules:
         return out;
       };
 
+      const isLandscape = (p: PhotoCandidate) => p.width / Math.max(1, p.height) >= 1.3;
+      const landscapeOnly = (list: PhotoCandidate[]) => list.filter(isLandscape);
+
+      const extractNumericTokens = (text: string): Set<string> => {
+        const matches = (text || '').match(/\d[\d,]*(?:\.\d+)?/g) || [];
+        return new Set(matches.map((m) => m.replace(/,/g, '')));
+      };
+
+      const numbersMatchNarration = (displayText: string, narrationNums: Set<string>): boolean => {
+        const displayNums = extractNumericTokens(displayText);
+        if (displayNums.size === 0) return true;
+        for (const n of displayNums) {
+          if (!narrationNums.has(n)) return false;
+        }
+        return true;
+      };
+
       const enrichedScenes = mergedScenes.map((scene) => {
         const celebKey = (scene.celebrityName || '').trim().toLowerCase();
         const brollKey = (scene.brollQuery || '').trim().toLowerCase();
         const celebCandidates = celebKey ? celebPhotoMap.get(celebKey) ?? [] : [];
+        const landscapeCelebs = landscapeOnly(celebCandidates);
         const brollCandidates = brollKey ? brollPhotoMap.get(brollKey) ?? [] : [];
         const focus = scene.visualFocus;
         const motionTemplate = scene.storyMotion?.template;
@@ -3230,7 +3364,7 @@ Rules:
         let chosen: PhotoCandidate | undefined;
 
         if (resolvedVisualType === 'stat-card') {
-          candidates = mergeUniquePhotos(brollCandidates, celebCandidates, 6);
+          candidates = mergeUniquePhotos(brollCandidates, landscapeCelebs, 6);
           chosen = candidates[0];
         } else if (resolvedVisualType === 'ai-art') {
           candidates = mergeUniquePhotos(brollCandidates, celebCandidates, 6);
@@ -3252,12 +3386,12 @@ Rules:
             );
             chosen = pickDistinct(`motion-collage::${brollKey || celebKey}`, candidates);
           } else {
-            candidates = mergeUniquePhotos(brollCandidates, celebCandidates, 6);
+            candidates = mergeUniquePhotos(brollCandidates, landscapeCelebs, 6);
             chosen = pickDistinct(`motion::${brollKey || celebKey}`, candidates);
           }
         } else if (resolvedVisualType === 'cinematic') {
           if (brollCandidates.length > 0) {
-            candidates = mergeUniquePhotos(brollCandidates, celebCandidates, 6);
+            candidates = mergeUniquePhotos(brollCandidates, landscapeCelebs, 6);
             chosen = pickDistinct(`broll::${brollKey}`, brollCandidates);
           } else if (focus === 'person' && celebCandidates.length > 0) {
             resolvedVisualType = 'celebrity';
@@ -3300,16 +3434,61 @@ Rules:
         const minSceneSec = aspectRatio === '9:16' ? 2.1 : 2.5;
         const defaultWps = aspectRatio === '9:16' ? 2.85 : 2.6;
         const safeDuration = Math.max(minSceneSec, Math.min(25, Number(scene.estimatedDuration) || words / defaultWps));
+        const narrationNums = extractNumericTokens(scene.narration || '');
+        const sceneWarnings: string[] = [];
+
+        const safeCalloutStat = numbersMatchNarration(scene.calloutStat || '', narrationNums)
+          ? (scene.calloutStat || '')
+          : '';
+        if (scene.calloutStat && !safeCalloutStat) {
+          sceneWarnings.push('Mismatched on-screen number stripped from callout');
+        }
+
+        let safeMetricStart = numbersMatchNarration(scene.storyMotion?.metricStart || '', narrationNums)
+          ? (scene.storyMotion?.metricStart || '')
+          : '';
+        let safeMetricEnd = numbersMatchNarration(scene.storyMotion?.metricEnd || '', narrationNums)
+          ? (scene.storyMotion?.metricEnd || '')
+          : '';
+        if ((scene.storyMotion?.metricStart && !safeMetricStart) || (scene.storyMotion?.metricEnd && !safeMetricEnd)) {
+          sceneWarnings.push('Mismatched chart metric stripped');
+        }
+
+        if (
+          safeMetricStart &&
+          safeMetricEnd &&
+          safeMetricStart.trim().toLowerCase() === safeMetricEnd.trim().toLowerCase()
+        ) {
+          safeMetricEnd = '';
+          sceneWarnings.push('Duplicate comparison metric cleared');
+        }
+        if (!chosen?.proxyUrl && (scene.visualType === 'cinematic' || scene.visualType === 'celebrity')) {
+          sceneWarnings.push('No verified photo found — using motion fallback');
+        }
+
+        const rawHeadline = scene.storyMotion?.headline || resolvedCaption || safeCalloutStat || '';
+        const safeHeadline = numbersMatchNarration(rawHeadline, narrationNums)
+          ? rawHeadline
+          : resolvedCaption || '';
+
+        const safeBeats = Array.isArray(scene.storyMotion?.beats)
+          ? scene.storyMotion.beats
+              .filter((b): b is string => typeof b === 'string' && b.trim().length > 0)
+              .filter((b) => numbersMatchNarration(b, narrationNums))
+              .slice(0, 4)
+          : [];
+
         const normalizedStoryMotion = scene.storyMotion
           ? {
-              template: scene.storyMotion.template || 'parallax-diorama',
+              template:
+                scene.storyMotion.template === 'versus-clash' && (!safeMetricStart || !safeMetricEnd)
+                  ? 'kinetic-beats'
+                  : scene.storyMotion.template || 'parallax-diorama',
               setting: scene.storyMotion.setting || 'cityscape',
-              headline: scene.storyMotion.headline || resolvedCaption || scene.calloutStat || '',
-              beats: Array.isArray(scene.storyMotion.beats)
-                ? scene.storyMotion.beats.filter((b): b is string => typeof b === 'string' && b.trim().length > 0).slice(0, 4)
-                : [],
-              metricStart: scene.storyMotion.metricStart ?? '',
-              metricEnd: scene.storyMotion.metricEnd ?? '',
+              headline: safeHeadline,
+              beats: safeBeats,
+              metricStart: safeMetricStart,
+              metricEnd: safeMetricEnd,
               routeFrom: scene.storyMotion.routeFrom ?? '',
               routeTo: scene.storyMotion.routeTo ?? '',
               intensity: scene.storyMotion.intensity || 'dynamic',
@@ -3318,6 +3497,8 @@ Rules:
 
         return {
           ...scene,
+          calloutStat: safeCalloutStat,
+          warnings: sceneWarnings.length > 0 ? sceneWarnings : undefined,
           photoCaption: resolvedCaption,
           visualType: resolvedVisualType,
           estimatedDuration: Number(safeDuration.toFixed(1)),
@@ -3328,12 +3509,109 @@ Rules:
         };
       });
 
+      const maxSecondsForVisualType = (vt: string): number => {
+        if (vt === 'stat-card') return 6.5;
+        if (vt === 'motion-story') return 12;
+        return 9;
+      };
+
+      const pacedScenes: typeof enrichedScenes = [];
+      let elapsedSec = 0;
+      for (const rawScene of enrichedScenes) {
+        const inHookWindow = elapsedSec < 45;
+        // Hook Mode: avoid plain stat-card boxes in the first 45 seconds
+        const scene =
+          inHookWindow && rawScene.visualType === 'stat-card'
+            ? { ...rawScene, visualType: rawScene.selectedPhotoUrl ? ('cinematic' as const) : ('stickman' as const) }
+            : rawScene;
+        const limitSec = inHookWindow ? 4.5 : maxSecondsForVisualType(scene.visualType);
+        const sentences = splitSentences(scene.narration || '');
+        if (scene.estimatedDuration > limitSec && sentences.length >= 2) {
+          const totalWords = sentences.reduce((s, sent) => s + sent.split(/\s+/).filter(Boolean).length, 0);
+          let accWords = 0;
+          let splitIdx = 1;
+          for (let si = 0; si < sentences.length - 1; si++) {
+            accWords += sentences[si].split(/\s+/).filter(Boolean).length;
+            splitIdx = si + 1;
+            if (accWords >= totalWords / 2) break;
+          }
+          const firstText = sentences.slice(0, splitIdx).join(' ').trim();
+          const secondText = sentences.slice(splitIdx).join(' ').trim();
+          if (firstText && secondText) {
+            const w1 = firstText.split(/\s+/).filter(Boolean).length;
+            const w2 = secondText.split(/\s+/).filter(Boolean).length;
+            const wps = aspectRatio === '9:16' ? 2.85 : 2.6;
+            const d1 = Number(Math.max(2.5, w1 / wps).toFixed(1));
+            const d2 = Number(Math.max(2.5, w2 / wps).toFixed(1));
+            const altVisualType =
+              scene.visualType === 'stat-card' || scene.visualType === 'motion-story'
+                ? scene.selectedPhotoUrl
+                  ? 'cinematic'
+                  : 'stickman'
+                : 'motion-story';
+
+            pacedScenes.push({
+              ...scene,
+              narration: firstText,
+              subtitleText: firstText,
+              estimatedDuration: d1,
+            });
+            pacedScenes.push({
+              ...scene,
+              narration: secondText,
+              subtitleText: secondText,
+              visualType: altVisualType,
+              estimatedDuration: d2,
+            });
+            elapsedSec += d1 + d2;
+            continue;
+          }
+        }
+        pacedScenes.push(scene);
+        elapsedSec += scene.estimatedDuration;
+      }
+
+      const diversifiedScenes = pacedScenes.map((scene, i, arr) => {
+        if (i < 2) return scene;
+        const keyOf = (s: typeof scene) => `${s.visualType}:${s.storyMotion?.template ?? ''}`;
+        const currentKey = keyOf(scene);
+        const prev1 = keyOf(arr[i - 1]);
+        const prev2 = keyOf(arr[i - 2]);
+
+        if (currentKey === prev1 && currentKey === prev2) {
+          if (scene.visualType === 'stat-card' || scene.visualType === 'motion-story') {
+            return {
+              ...scene,
+              visualType: scene.selectedPhotoUrl ? 'cinematic' : 'stickman',
+            };
+          }
+          if (scene.visualType === 'cinematic') {
+            return {
+              ...scene,
+              visualType: 'motion-story',
+              storyMotion: {
+                template: 'photo-collage-drift',
+                setting: scene.storyMotion?.setting || 'cityscape',
+                headline: scene.storyMotion?.headline || scene.photoCaption || '',
+                beats: scene.storyMotion?.beats || [],
+                metricStart: scene.storyMotion?.metricStart ?? '',
+                metricEnd: scene.storyMotion?.metricEnd ?? '',
+                routeFrom: scene.storyMotion?.routeFrom ?? '',
+                routeTo: scene.storyMotion?.routeTo ?? '',
+                intensity: 'dynamic',
+              },
+            };
+          }
+        }
+        return scene;
+      });
+
       res.json({
         title: firstChapter?.title || 'Untitled Video',
         suggestedMusicMood: firstChapter?.suggestedMusicMood || 'desi-beat',
         suggestedVoiceStyle:
           firstChapter?.suggestedVoiceStyle || 'Clear, engaging documentary storyteller',
-        scenes: enrichedScenes,
+        scenes: diversifiedScenes,
         chaptersProcessed: chapters.length,
       });
     } catch (err) {
@@ -3410,8 +3688,25 @@ Rules:
         return res.status(400).json({ error: 'Narration text is required for voiceover generation.' });
       }
 
-      const cleanSpoken = sanitizeSpokenLine(text) || text.trim();
-      const result = await synthesizeSpeechWav({ text: cleanSpoken, voiceName, style, trimDeadAir });
+      const cleanSpoken = normalizeTextForTts(sanitizeSpokenLine(text) || text.trim());
+      let result = await synthesizeSpeechWav({ text: cleanSpoken, voiceName, style, trimDeadAir });
+      if (isDurationSuspicious(cleanSpoken, result.durationSec)) {
+        console.warn(`Suspicious TTS duration (${result.durationSec}s) for single scene; retrying once.`);
+        try {
+          const retry = await synthesizeSpeechWav({
+            text: cleanSpoken,
+            voiceName,
+            style,
+            trimDeadAir,
+            bypassCache: true,
+          });
+          if (!isDurationSuspicious(cleanSpoken, retry.durationSec)) {
+            result = retry;
+          }
+        } catch (retryErr) {
+          console.warn('Single-scene TTS glitch retry failed, keeping original:', retryErr);
+        }
+      }
       res.json(result);
     } catch (err) {
       const formatted = formatGeminiError(err);
@@ -3448,7 +3743,7 @@ Rules:
       }
 
       const cleaned = segments.map((s) => (typeof s === 'string' ? s.trim() : ''));
-      const sanitizedSegments = cleaned.map((seg) => sanitizeSpokenLine(seg) || seg);
+      const sanitizedSegments = cleaned.map((seg) => normalizeTextForTts(sanitizeSpokenLine(seg) || seg));
       if (sanitizedSegments.every((s) => !s)) {
         return res.status(400).json({ error: 'Narration segments cannot be empty.' });
       }
@@ -3464,6 +3759,35 @@ Rules:
             style,
             trimDeadAir,
           });
+          for (let ci = 0; ci < sceneClips.length; ci++) {
+            const clip = sceneClips[ci];
+            const segText = sanitizedSegments[clip.sceneIndex] || '';
+            if (isDurationSuspicious(segText, clip.durationSec)) {
+              console.warn(
+                `Suspicious batch TTS duration (${clip.durationSec}s) on scene ${clip.sceneIndex}; retrying once.`,
+              );
+              try {
+                const retry = await synthesizeSpeechWav({
+                  text: segText,
+                  voiceName,
+                  style,
+                  trimDeadAir,
+                  bypassCache: true,
+                });
+                if (!isDurationSuspicious(segText, retry.durationSec)) {
+                  sceneClips[ci] = {
+                    ...clip,
+                    audioBase64: retry.audioBase64,
+                    mimeType: retry.mimeType,
+                    durationSec: retry.durationSec,
+                    transcriptChunks: retry.transcriptChunks,
+                  };
+                }
+              } catch (retryErr) {
+                console.warn(`Batch TTS retry failed for scene ${clip.sceneIndex}:`, retryErr);
+              }
+            }
+          }
           const totalDurationSec = Number(
             sceneClips.reduce((sum, c) => sum + c.durationSec, 0).toFixed(2),
           );

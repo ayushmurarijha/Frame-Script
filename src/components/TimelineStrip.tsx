@@ -23,6 +23,7 @@ interface TimelineStripProps {
   onDuplicateScene: (sceneId: string) => void;
   onDeleteScene: (sceneId: string) => void;
   onMoveScene: (sceneId: string, dir: -1 | 1) => void;
+  onSpinOffShort?: () => void;
 }
 
 function formatTotalRuntime(sec: number): string {
@@ -70,9 +71,16 @@ export function TimelineStrip({
   onDuplicateScene,
   onDeleteScene,
   onMoveScene,
+  onSpinOffShort,
 }: TimelineStripProps) {
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
+  const [showWarningsOnly, setShowWarningsOnly] = useState(false);
   const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+
+  const warningCount = scenes.filter((s) => s.warnings && s.warnings.length > 0).length;
+  const visibleScenes = showWarningsOnly
+    ? scenes.filter((s) => s.warnings && s.warnings.length > 0)
+    : scenes;
 
   // Automatically keep the active playhead or selected scene visible on long timelines
   useEffect(() => {
@@ -97,14 +105,43 @@ export function TimelineStrip({
           <span className="font-mono tabular-nums">{formatTotalRuntime(totalDuration)}</span>
         </div>
 
-        <button
-          type="button"
-          onClick={onAddScene}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium text-[#E5E7EB] hover:text-white hover:bg-white/[0.07] transition-colors whitespace-nowrap"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          <span>Add Scene</span>
-        </button>
+        <div className="flex items-center gap-2">
+          {warningCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowWarningsOnly((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap border ${
+                showWarningsOnly
+                  ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
+                  : 'bg-white/[0.04] text-amber-300/90 border-white/[0.08] hover:bg-amber-500/10'
+              }`}
+              title="Filter timeline to only show scenes with warnings"
+            >
+              <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-amber-500 text-[#0E1013] text-[10px] font-bold">
+                !
+              </span>
+              <span>{showWarningsOnly ? `Showing Warnings (${warningCount})` : `Warnings (${warningCount})`}</span>
+            </button>
+          )}
+          {onSpinOffShort && scenes.length > 3 && (
+            <button
+              type="button"
+              onClick={onSpinOffShort}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium text-[#E5E7EB] bg-white/[0.04] hover:bg-white/[0.1] border border-white/[0.08] transition-colors whitespace-nowrap"
+              title="Trim timeline to the first ~45s hook and switch to 9:16 vertical Shorts format"
+            >
+              <span>Spin Off Short (9:16)</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onAddScene}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium text-[#E5E7EB] hover:text-white hover:bg-white/[0.07] transition-colors whitespace-nowrap"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Add Scene</span>
+          </button>
+        </div>
       </div>
 
       <div className="flex items-stretch gap-3 px-5 py-3.5 overflow-x-auto">
@@ -113,8 +150,20 @@ export function TimelineStrip({
             Scenes appear here once generated. You can reorder scenes, swap celebrity photos, or
             customize stickman animations individually.
           </div>
+        ) : visibleScenes.length === 0 ? (
+          <div className="flex items-center gap-3 text-xs text-[#9CA3AF] py-6">
+            <span>No flagged scenes remaining.</span>
+            <button
+              type="button"
+              onClick={() => setShowWarningsOnly(false)}
+              className="px-2.5 py-1 rounded bg-white/[0.08] text-white hover:bg-white/[0.14] transition-colors"
+            >
+              Show all scenes
+            </button>
+          </div>
         ) : (
-          scenes.map((scene, idx) => {
+          visibleScenes.map((scene) => {
+            const idx = scenes.findIndex((s) => s.id === scene.id);
             const isSelected = scene.id === selectedSceneId;
             const isActive = scene.id === activePlayheadSceneId;
             const showPhoto =
@@ -169,6 +218,14 @@ export function TimelineStrip({
               >
                 {/* Thumbnail preview */}
                 <div className="relative h-20 lg:h-24 w-full bg-[#0E1013] border-b border-white/[0.06] overflow-hidden flex">
+                  {scene.warnings && scene.warnings.length > 0 && (
+                    <div
+                      title={scene.warnings.join(' • ')}
+                      className="absolute top-1.5 right-1.5 z-20 flex items-center justify-center w-5 h-5 rounded-full bg-amber-500/95 text-[#0E1013] text-[11px] font-bold shadow"
+                    >
+                      !
+                    </div>
+                  )}
                   {scene.visualType === 'motion-story' ? (
                     <div className="relative w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-[#132230] via-[#121824] to-[#1D1510] px-2.5 text-center overflow-hidden">
                       {scene.selectedPhotoUrl && !failedImages[scene.selectedPhotoUrl] && (

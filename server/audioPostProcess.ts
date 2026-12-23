@@ -22,8 +22,8 @@ export interface PauseTrimResult {
 export function tightenInternalPcmGaps(
   pcm: Buffer,
   transcriptChunks: TranscriptChunkTiming[],
-  maxGapMs = 380,
-  keepGapMs = 150,
+  maxGapMs = 300,
+  keepGapMs = 120,
 ): PauseTrimResult {
   const safePcm = pcm.length % 2 === 1 ? pcm.subarray(0, pcm.length - 1) : pcm;
   const frameMs = 10;
