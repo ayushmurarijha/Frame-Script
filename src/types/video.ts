@@ -254,6 +254,8 @@ export interface YouTubeKitResult {
   chapters: Array<{ timestamp: string; label: string }>;
   tags: string[];
   thumbnailPrompt: string;
+  /** Short headline options suggested for the thumbnail. */
+  thumbnailTexts?: string[];
   thumbnailPreviewUrl?: string;
 }
 

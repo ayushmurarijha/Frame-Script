@@ -4029,6 +4029,10 @@ Critical rule:
             items: { type: Type.STRING },
           },
           thumbnailPrompt: { type: Type.STRING },
+          thumbnailTexts: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+          },
         },
         required: ['titles', 'chapterTitles', 'summaryParagraph', 'tags', 'thumbnailPrompt'],
       };
@@ -4051,7 +4055,8 @@ Requirements:
 - "titles": 3 distinct clickable YouTube titles (curiosity gap, bold claim, or story arc, under 68 characters each).
 - "summaryParagraph": 2-3 SEO-rich sentences summarizing the video naturally with search keywords.
 - "tags": 12-16 relevant YouTube SEO tags (single phrases).
-- "thumbnailPrompt": A vivid 16:9 YouTube thumbnail visual prompt describing subject, facial expression/object focal point, lighting contrast, and composition (no text clutter).`;
+- "thumbnailPrompt": A vivid 16:9 YouTube thumbnail visual prompt describing subject, facial expression/object focal point, lighting contrast, and composition (no text clutter). Rules: show the video's real core hook (never an invented claim); one clear focal subject; keep the bottom-right corner and bottom edge empty; no play-button icons, no graphic or violent imagery; it must stay readable when shrunk to a postage stamp.
+- "thumbnailTexts": 3 thumbnail headline options of 1-4 words each, in the video's language mix (Hinglish is fine), each a genuinely different angle (a number, a question, a contrast). Every claim must be something the video actually says.`;
 
       let kitData: {
         titles: string[];
@@ -4059,6 +4064,7 @@ Requirements:
         summaryParagraph: string;
         tags: string[];
         thumbnailPrompt: string;
+        thumbnailTexts?: string[];
       } | null = null;
 
       try {
@@ -4116,6 +4122,10 @@ Requirements:
         thumbnailPrompt:
           kitData?.thumbnailPrompt ||
           `Dramatic 16:9 high-contrast YouTube thumbnail for "${title}", moody rim lighting, clear central focal subject, rich depth of field`,
+        thumbnailTexts: (kitData?.thumbnailTexts ?? [])
+          .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+          .map((t) => t.trim().slice(0, 40))
+          .slice(0, 3),
       });
     } catch (err) {
       const formatted = formatGeminiError(err, 'storyboard');
