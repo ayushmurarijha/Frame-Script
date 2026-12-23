@@ -1,5 +1,5 @@
-import { useDeferredValue, useMemo, useRef, useState } from 'react';
-import { Camera, Download, Loader2 } from 'lucide-react';
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { Camera, Download, ImagePlus, Loader2, X } from 'lucide-react';
 import type { SceneItem } from '../types/video';
 import { renderSceneVisualOnly } from '../engine/videoCanvasRenderer';
 import { computeCalloutTriggerTime } from '../engine/speechMotionSync';
@@ -34,6 +34,9 @@ interface Props {
 }
 
 interface FrameMeta {
+  /** Stable key: scene id for auto frames, `custom-N` for photos the user added. */
+  key: string;
+  custom?: boolean;
   sceneId: string;
   index: number;
   score: number;
@@ -132,18 +135,153 @@ function composeThumbnail(
 }
 
 const DEFAULT_CONCEPTS: Concept[] = ['text', 'number', 'clean', 'text', 'number', 'clean'];
+const MAX_CUSTOM_PHOTOS = 8;
+const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+
+/** Draws an image on a 1280x720 canvas like CSS object-fit: cover, so any photo shape fills the thumbnail. */
+export function drawCover(img: CanvasImageSource, iw: number, ih: number): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  canvas.width = THUMB_W;
+  canvas.height = THUMB_H;
+  const ctx = canvas.getContext('2d');
+  if (!ctx || iw <= 0 || ih <= 0) return canvas;
+  const scale = Math.max(THUMB_W / iw, THUMB_H / ih);
+  const w = iw * scale;
+  const h = ih * scale;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, (THUMB_W - w) / 2, (THUMB_H - h) / 2, w, h);
+  return canvas;
+}
+
+async function blobToCover(blob: Blob): Promise<HTMLCanvasElement> {
+  if (!blob.type.startsWith('image/')) throw new Error('Ye image file nahi hai.');
+  if (blob.size > MAX_UPLOAD_BYTES) throw new Error('Photo 20 MB se badi hai.');
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = new Image();
+    await new Promise<void>((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () => reject(new Error('Photo khul nahi paayi.'));
+      img.src = url;
+    });
+    return drawCover(img, img.naturalWidth, img.naturalHeight);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+const SEARCH_SITES: { label: string; url: (q: string) => string; hint: string }[] = [
+  {
+    label: 'Google Images',
+    url: (q) => `https://www.google.com/search?tbm=isch&tbs=sur:fmc&q=${q}`,
+    hint: 'Usage rights: reuse with modification filter laga hua hai',
+  },
+  { label: 'Bing', url: (q) => `https://www.bing.com/images/search?q=${q}`, hint: 'Tools > License se filter karein' },
+  { label: 'Pexels', url: (q) => `https://www.pexels.com/search/${q}/`, hint: 'Free to use' },
+  { label: 'Unsplash', url: (q) => `https://unsplash.com/s/photos/${q}`, hint: 'Free to use' },
+  { label: 'Pixabay', url: (q) => `https://pixabay.com/images/search/${q}/`, hint: 'Free to use' },
+  { label: 'Openverse', url: (q) => `https://openverse.org/search/image?q=${q}`, hint: 'Creative Commons' },
+];
 
 export function ThumbnailFramePicker({ scenes, imageCache, title, script, suggestedTexts = [] }: Props) {
-  const [frames, setFrames] = useState<FrameMeta[]>([]);
-  const basesRef = useRef<HTMLCanvasElement[]>([]);
+  const [autoFrames, setAutoFrames] = useState<FrameMeta[]>([]);
+  const autoBasesRef = useRef<HTMLCanvasElement[]>([]);
+  const [customPhotos, setCustomPhotos] = useState<{ key: string; name: string; canvas: HTMLCanvasElement }[]>([]);
+  const customCounter = useRef(0);
+  const [photoUrl, setPhotoUrl] = useState('');
+  const [dragOver, setDragOver] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const [headline, setHeadline] = useState('');
-  const [concepts, setConcepts] = useState<Concept[]>(DEFAULT_CONCEPTS);
+  const [concepts, setConcepts] = useState<Record<string, Concept>>({});
   const [showZones, setShowZones] = useState(false);
   const [selected, setSelected] = useState(0);
   const [version, setVersion] = useState(0);
   const deferredHeadline = useDeferredValue(headline);
+
+  // Photos the user added come first, then the auto-picked scene frames.
+  const frames = useMemo<FrameMeta[]>(
+    () => [
+      ...customPhotos.map((c) => ({
+        key: c.key,
+        custom: true,
+        sceneId: c.key,
+        index: -1,
+        score: 0,
+        reasons: ['Meri photo', c.name.slice(0, 24)],
+        statText: '',
+      })),
+      ...autoFrames,
+    ],
+    [customPhotos, autoFrames],
+  );
+  const bases = useMemo(
+    () => [...customPhotos.map((c) => c.canvas), ...autoBasesRef.current],
+    // autoBasesRef changes only together with autoFrames.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [customPhotos, autoFrames],
+  );
+  const conceptOf = (key: string, i: number): Concept => concepts[key] ?? DEFAULT_CONCEPTS[i % DEFAULT_CONCEPTS.length];
+
+  const addPhotoBlobs = async (blobs: Blob[], names: string[] = []) => {
+    const added: { key: string; name: string; canvas: HTMLCanvasElement }[] = [];
+    const errors: string[] = [];
+    for (let i = 0; i < blobs.length; i++) {
+      if (customPhotos.length + added.length >= MAX_CUSTOM_PHOTOS) {
+        errors.push(`Max ${MAX_CUSTOM_PHOTOS} photos.`);
+        break;
+      }
+      try {
+        const canvas = await blobToCover(blobs[i]);
+        added.push({ key: `custom-${++customCounter.current}`, name: names[i] || 'photo', canvas });
+      } catch (err) {
+        errors.push(err instanceof Error ? err.message : 'Photo add nahi ho paayi.');
+      }
+    }
+    if (added.length > 0) {
+      setCustomPhotos((prev) => [...added, ...prev]);
+      setSelected(0);
+      setNote(`${added.length} photo add hui. Neeche concept chunein aur download karein.`);
+    } else if (errors.length > 0) {
+      setNote(errors[0]);
+    }
+  };
+
+  const addFromUrl = async () => {
+    const url = photoUrl.trim();
+    if (!/^https?:\/\//i.test(url)) {
+      setNote('Poora image link daalein (https://...).');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(String(res.status));
+      await addPhotoBlobs([await res.blob()], [url.split('/').pop() || 'url']);
+      setPhotoUrl('');
+    } catch {
+      setNote('Ye site direct download nahi karne deti. Photo par right-click > Copy image karke yahan Ctrl+V karein, ya save karke upload karein.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Ctrl+V anywhere on the page: an image on the clipboard becomes a thumbnail base.
+  const addPhotoBlobsRef = useRef(addPhotoBlobs);
+  addPhotoBlobsRef.current = addPhotoBlobs;
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const files = Array.from(e.clipboardData?.files ?? []).filter((f) => f.type.startsWith('image/'));
+      if (files.length === 0) return;
+      e.preventDefault();
+      void addPhotoBlobsRef.current(files, files.map((f) => f.name || 'pasted'));
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, []);
+
+  const searchQuery = encodeURIComponent((headline.trim() || title || '').replace(/[^\p{L}\p{N} ]/gu, ' ').trim());
 
   const checks = useMemo(() => checkThumbnailText(deferredHeadline, script), [deferredHeadline, script]);
 
@@ -174,6 +312,7 @@ export function ThumbnailFramePicker({ scenes, imageCache, title, script, sugges
           renderSceneVisualOnly(ctx, THUMB_W, THUMB_H, scene, pick.timeSec, imageCache);
           bases.push(canvas);
           metas.push({
+            key: pick.sceneId,
             sceneId: pick.sceneId,
             index: pick.index,
             score: Math.round(pick.score),
@@ -181,8 +320,8 @@ export function ThumbnailFramePicker({ scenes, imageCache, title, script, sugges
             statText: pickBigNumber(scene.calloutStat, scene.narration),
           });
         }
-        basesRef.current = bases;
-        setFrames(metas);
+        autoBasesRef.current = bases;
+        setAutoFrames(metas);
         setSelected(0);
         setVersion((v) => v + 1);
         if (metas.length === 0) setNote('Koi suitable frame nahi mila.');
@@ -197,21 +336,20 @@ export function ThumbnailFramePicker({ scenes, imageCache, title, script, sugges
   const previews = useMemo(
     () =>
       frames.map((f, i) =>
-        composeThumbnail(basesRef.current[i], concepts[i] ?? 'text', deferredHeadline, f.statText || pickBigNumber(deferredHeadline), showZones).toDataURL(
+        composeThumbnail(bases[i], conceptOf(f.key, i), deferredHeadline, f.statText || pickBigNumber(deferredHeadline), showZones).toDataURL(
           'image/jpeg',
           0.82,
         ),
       ),
-    // basesRef changes only together with `version`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [frames, concepts, deferredHeadline, showZones, version],
+    [frames, bases, concepts, deferredHeadline, showZones, version],
   );
 
   const exportFrame = (i: number) => {
     const f = frames[i];
     const canvas = composeThumbnail(
-      basesRef.current[i],
-      concepts[i] ?? 'text',
+      bases[i],
+      conceptOf(f.key, i),
       headline,
       f.statText || pickBigNumber(headline),
       false,
@@ -220,7 +358,7 @@ export function ThumbnailFramePicker({ scenes, imageCache, title, script, sugges
     const slug = (title || 'thumbnail').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
     const a = document.createElement('a');
     a.href = enc.dataUrl;
-    a.download = `${slug || 'thumbnail'}-${String.fromCharCode(65 + i)}-${concepts[i] ?? 'text'}.jpg`;
+    a.download = `${slug || 'thumbnail'}-${String.fromCharCode(65 + i)}-${conceptOf(f.key, i)}.jpg`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -278,9 +416,92 @@ export function ThumbnailFramePicker({ scenes, imageCache, title, script, sugges
         className="w-full inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-md border border-white/[0.12] bg-[#1D2129] hover:bg-[#252B36] disabled:opacity-45 text-xs font-medium text-white transition-colors"
       >
         {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Camera className="w-3.5 h-3.5" />}
-        <span>{frames.length > 0 ? 'Find again' : 'Find best frames'}</span>
+        <span>{autoFrames.length > 0 ? 'Find again' : 'Find best frames'}</span>
       </button>
       {note && <div className="text-[11px] text-amber-300">{note}</div>}
+
+      <div
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragOver(true);
+        }}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragOver(false);
+          const files = Array.from(e.dataTransfer.files).filter((f) => f.type.startsWith('image/'));
+          if (files.length > 0) void addPhotoBlobs(files, files.map((f) => f.name));
+        }}
+        className={`rounded-md border border-dashed p-2.5 space-y-2 ${
+          dragOver ? 'border-[#E85D2A] bg-[#E85D2A]/10' : 'border-white/[0.15] bg-[#101318]'
+        }`}
+      >
+        <div className="text-[11px] font-medium text-[#E5E7EB]">Meri photos (Google ya kahin se bhi)</div>
+        <div className="text-[10px] text-[#9CA3AF] leading-relaxed">
+          Photo yahan drag karein, Ctrl+V se paste karein (browser mein photo par right-click &gt; Copy image), ya upload
+          karein. Ye auto frames ke saath thumbnail base ban jaati hai.
+        </div>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            const files = Array.from(e.target.files ?? []);
+            if (files.length > 0) void addPhotoBlobs(files, files.map((f) => f.name));
+            e.target.value = '';
+          }}
+        />
+        <button
+          type="button"
+          onClick={() => fileInputRef.current?.click()}
+          className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-md border border-white/[0.12] bg-[#1D2129] hover:bg-[#252B36] text-xs text-white"
+        >
+          <ImagePlus className="w-3.5 h-3.5" />
+          <span>Photo upload karein</span>
+        </button>
+        <div className="flex gap-1.5">
+          <input
+            value={photoUrl}
+            onChange={(e) => setPhotoUrl(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && void addFromUrl()}
+            placeholder="Image link paste karein (https://...)"
+            className="min-w-0 flex-1 px-2 py-1.5 text-[11px] bg-[#0E1013] border border-white/[0.1] rounded-md text-[#E5E7EB] focus:outline-none focus:border-[#E85D2A]"
+          />
+          <button
+            type="button"
+            onClick={() => void addFromUrl()}
+            disabled={busy || !photoUrl.trim()}
+            className="px-2.5 rounded-md border border-white/[0.12] bg-[#1D2129] hover:bg-[#252B36] disabled:opacity-45 text-[11px] text-white"
+          >
+            Add
+          </button>
+        </div>
+        {searchQuery && (
+          <div className="space-y-1">
+            <div className="text-[10px] text-[#9CA3AF]">Is topic ki photo dhoondhein (naye tab mein khulega):</div>
+            <div className="flex flex-wrap gap-1.5">
+              {SEARCH_SITES.map((site) => (
+                <a
+                  key={site.label}
+                  href={site.url(searchQuery)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title={site.hint}
+                  className="px-2 py-1 rounded-full border border-white/[0.12] bg-[#1D2129] hover:bg-[#252B36] text-[10px] text-[#E5E7EB]"
+                >
+                  {site.label}
+                </a>
+              ))}
+            </div>
+          </div>
+        )}
+        <div className="text-[10px] text-amber-300/90 leading-relaxed">
+          Dhyan rahe: Google par dikhne wali zyada tar photos copyrighted hoti hain. "Free to use" wali sites ya Google ka
+          usage-rights filter use karein, warna thumbnail par strike aa sakta hai.
+        </div>
+      </div>
 
       {frames.length > 0 && (
         <>
@@ -292,11 +513,21 @@ export function ThumbnailFramePicker({ scenes, imageCache, title, script, sugges
           <div className="grid grid-cols-2 gap-2">
             {frames.map((f, i) => (
               <div
-                key={f.sceneId}
-                className={`rounded-md border bg-black overflow-hidden ${
-                  i === sel ? 'border-[#E85D2A]' : tone[concepts[i] ?? 'text']
+                key={f.key}
+                className={`relative rounded-md border bg-black overflow-hidden ${
+                  i === sel ? 'border-[#E85D2A]' : tone[conceptOf(f.key, i)]
                 }`}
               >
+                {f.custom && (
+                  <button
+                    type="button"
+                    aria-label="Photo hatayein"
+                    onClick={() => setCustomPhotos((prev) => prev.filter((c) => c.key !== f.key))}
+                    className="absolute right-1 top-1 z-10 rounded-full bg-black/70 p-0.5 text-white hover:bg-black"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
                 <button type="button" onClick={() => setSelected(i)} className="block w-full">
                   <img src={previews[i]} alt={`Option ${String.fromCharCode(65 + i)}`} className="w-full aspect-video object-cover" />
                 </button>
@@ -304,7 +535,7 @@ export function ThumbnailFramePicker({ scenes, imageCache, title, script, sugges
                   <div className="flex items-center justify-between gap-2">
                     <div className="min-w-0 text-[10px] text-[#9CA3AF] leading-tight">
                       <div className="text-[#E5E7EB] font-semibold">
-                        {String.fromCharCode(65 + i)} · Scene {f.index + 1} · {f.score}
+                        {String.fromCharCode(65 + i)} · {f.custom ? 'Meri photo' : `Scene ${f.index + 1} · ${f.score}`}
                       </div>
                       <div className="truncate">{f.reasons.slice(0, 2).join(', ')}</div>
                     </div>
@@ -318,12 +549,8 @@ export function ThumbnailFramePicker({ scenes, imageCache, title, script, sugges
                     </button>
                   </div>
                   <select
-                    value={concepts[i] ?? 'text'}
-                    onChange={(e) => {
-                      const next = [...concepts];
-                      next[i] = e.target.value as Concept;
-                      setConcepts(next);
-                    }}
+                    value={conceptOf(f.key, i)}
+                    onChange={(e) => setConcepts((prev) => ({ ...prev, [f.key]: e.target.value as Concept }))}
                     className="w-full text-[10px] bg-[#0E1013] border border-white/[0.1] rounded px-1 py-0.5 text-[#E5E7EB]"
                   >
                     {(Object.keys(CONCEPT_LABEL) as Concept[]).map((c) => (

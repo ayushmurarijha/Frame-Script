@@ -1,11 +1,11 @@
 export type AspectRatio = '16:9' | '9:16' | '1:1';
 
-export type ExportResolution = '720p' | '1080p' | '1440p' | '2160p';
+export type ExportResolution = '360p' | '480p' | '720p' | '1080p' | '1440p' | '2160p';
 
 export type ExportFps = 24 | 30 | 60;
 
 /** Encoder quality preset: trades render time and file size for fidelity. */
-export type ExportQuality = 'standard' | 'high' | 'max';
+export type ExportQuality = 'draft' | 'low' | 'standard' | 'high' | 'max';
 
 export type VisualType =
   | 'motion-story'

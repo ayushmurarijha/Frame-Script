@@ -1,4 +1,5 @@
 import type { SceneItem } from '../types/video';
+import { splitSentences } from './sentences.ts';
 
 /** Speaking rate used for estimates when no real voice duration exists (matches the server). */
 export const WORDS_PER_SECOND = 2.6;
@@ -47,7 +48,7 @@ export function checkPacing(scenes: SceneItem[]): PacingIssue[] {
 export function splitNarrationAtSentences(text: string, maxWords = 26): string[] {
   const clean = (text || '').replace(/\s+/g, ' ').trim();
   if (!clean) return [];
-  const sentences = clean.match(/[^.!?।]+[.!?।]+["')\]”’]*|[^.!?।]+$/g)?.map((s) => s.trim()).filter(Boolean) ?? [clean];
+  const sentences = splitSentences(clean);
 
   // Break any sentence that is itself too long at clause punctuation, then by word count.
   const units: string[] = [];
@@ -89,6 +90,42 @@ export function splitNarrationAtSentences(text: string, maxWords = 26): string[]
   return out;
 }
 
+/**
+ * Splits text into `pieces` roughly equal parts, preferring clause punctuation near each
+ * ideal cut and never leaving a part shorter than 4 words. Used when a scene is too long
+ * only because of its voice duration, even though it is a single short sentence.
+ */
+export function splitNarrationBalanced(text: string, pieces: number): string[] {
+  const words = (text || '').split(/\s+/).filter(Boolean);
+  const n = Math.min(pieces, Math.floor(words.length / 4));
+  if (n < 2) return [words.join(' ')].filter(Boolean);
+  const size = words.length / n;
+  const cuts: number[] = [];
+  for (let k = 1; k < n; k++) {
+    const ideal = Math.round(size * k);
+    let best = ideal;
+    let bestDist = Infinity;
+    const lo = Math.max((cuts[cuts.length - 1] ?? 0) + 4, Math.round(ideal - size * 0.35));
+    const hi = Math.min(words.length - 4 * (n - k), Math.round(ideal + size * 0.35));
+    for (let i = lo; i <= hi; i++) {
+      const clausEnd = /[,;:—–.!?।]$/.test(words[i - 1] ?? '');
+      const dist = Math.abs(i - ideal) + (clausEnd ? -2 : 0);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = i;
+      }
+    }
+    cuts.push(Math.min(Math.max(best, (cuts[cuts.length - 1] ?? 0) + 4), words.length - 4 * (n - k)));
+  }
+  const out: string[] = [];
+  let prev = 0;
+  for (const c of [...cuts, words.length]) {
+    out.push(words.slice(prev, c).join(' '));
+    prev = c;
+  }
+  return out.filter(Boolean);
+}
+
 const CAMERA_ROTATION: SceneItem['cameraMotion'][] = ['zoom-in', 'pan-right', 'zoom-out', 'pan-left'];
 
 /**
@@ -100,8 +137,11 @@ export function splitSceneForPacing(
   scene: SceneItem,
   makeId: () => string,
   maxWords = 26,
+  /** When sentence splitting finds nothing, cut into this many balanced pieces. */
+  forcePieces = 2,
 ): SceneItem[] | null {
-  const parts = splitNarrationAtSentences(scene.narration, maxWords);
+  let parts = splitNarrationAtSentences(scene.narration, maxWords);
+  if (parts.length < 2) parts = splitNarrationBalanced(scene.narration, forcePieces);
   if (parts.length < 2) return null;
   return parts.map((narration, i) => {
     const base: SceneItem = {
@@ -128,12 +168,15 @@ export function applyPacingSplits(
   scenes: SceneItem[],
   makeId: () => string,
 ): { scenes: SceneItem[]; splitCount: number; changedIds: string[] } {
-  const issueIds = new Set(checkPacing(scenes).map((i) => i.sceneId));
+  const issues = new Map(checkPacing(scenes).map((i) => [i.sceneId, i]));
   const next: SceneItem[] = [];
   const changedIds: string[] = [];
   let splitCount = 0;
   for (const s of scenes) {
-    const replaced = issueIds.has(s.id) ? splitSceneForPacing(s, makeId) : null;
+    const issue = issues.get(s.id);
+    const replaced = issue
+      ? splitSceneForPacing(s, makeId, 26, Math.max(2, Math.ceil(issue.seconds / issue.limit)))
+      : null;
     if (replaced) {
       splitCount++;
       replaced.forEach((r) => changedIds.push(r.id));

@@ -67,3 +67,16 @@ test('effort label rises with resolution, fps and quality', () => {
   assert.equal(getExportEffort('2160p', 30, 'high'), 'very-slow');
   assert.equal(getExportEffort('1440p', 24, 'standard'), 'normal');
 });
+
+test('low-quality options exist and are cheaper than standard', async () => {
+  const { EXPORT_QUALITY_PROFILES, EXPORT_RESOLUTIONS } = await import('./exportQuality.ts');
+  assert.equal(isExportQuality('draft'), true);
+  assert.equal(isExportQuality('low'), true);
+  assert.ok(EXPORT_QUALITY_PROFILES.draft.crf > EXPORT_QUALITY_PROFILES.low.crf);
+  assert.ok(EXPORT_QUALITY_PROFILES.low.crf > EXPORT_QUALITY_PROFILES.standard.crf);
+  assert.ok(EXPORT_QUALITY_PROFILES.draft.encodeCost < EXPORT_QUALITY_PROFILES.standard.encodeCost);
+  assert.ok(EXPORT_RESOLUTIONS.some((r) => r.id === '360p') && EXPORT_RESOLUTIONS.some((r) => r.id === '480p'));
+  assert.deepEqual(getExportDimensions('16:9', '360p'), { width: 640, height: 360 });
+  assert.deepEqual(getExportDimensions('16:9', '480p'), { width: 854, height: 480 });
+  assert.deepEqual(getExportDimensions('9:16', '480p'), { width: 480, height: 854 });
+});
