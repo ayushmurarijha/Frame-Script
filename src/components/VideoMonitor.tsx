@@ -392,9 +392,11 @@ export function VideoMonitor({
                   <div className="min-w-0">
                     <div className="text-xs font-medium text-[#E5E7EB]">Google Drive Backup</div>
                     <div className="text-[11px] text-[#8B93A1] truncate">
-                      {driveAuth.signedIn
-                        ? `Connected as ${driveAuth.email || driveAuth.displayName || 'Google account'}`
-                        : 'Save finished MP4 directly to your Google Drive'}
+                      {!driveAuth.configured
+                        ? 'Add VITE_GOOGLE_CLIENT_ID to .env.local to enable Drive uploads'
+                        : driveAuth.signedIn
+                          ? `Connected as ${driveAuth.email || driveAuth.displayName || 'Google account'}`
+                          : 'Save finished MP4 directly to your Google Drive'}
                     </div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
