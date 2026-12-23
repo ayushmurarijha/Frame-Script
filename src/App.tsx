@@ -179,6 +179,10 @@ export default function App() {
 
   // Playback state
   const [isPlaying, setIsPlaying] = useState(false);
+  const [fullTimelineSnapshot, setFullTimelineSnapshot] = useState<{
+    scenes: SceneItem[];
+    aspectRatio: AspectRatio;
+  } | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [muted, setMuted] = useState(false);
   const [renderTick, setRenderTick] = useState(0);
@@ -537,23 +541,51 @@ export default function App() {
     return () => cancelAnimationFrame(rafId);
   }, [isPlaying, totalDuration]);
 
-  // Spacebar shortcut for play/pause
+  // Editor keyboard shortcuts: Space (play/pause), Left/Right (prev/next scene), W (next warning)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code !== 'Space') return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON') return;
       if (scenes.length === 0) return;
-      e.preventDefault();
-      if (isPlaying) {
-        stopPlayback();
-      } else {
-        void startPlaybackFrom(currentTime);
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        if (isPlaying) {
+          stopPlayback();
+        } else {
+          void startPlaybackFrom(currentTime);
+        }
+        return;
+      }
+
+      if (e.code === 'ArrowLeft' || e.code === 'ArrowRight') {
+        e.preventDefault();
+        const curIdx = scenes.findIndex((s) => s.id === selectedSceneId);
+        const nextIdx =
+          e.code === 'ArrowRight'
+            ? Math.min(scenes.length - 1, curIdx < 0 ? 0 : curIdx + 1)
+            : Math.max(0, curIdx < 0 ? 0 : curIdx - 1);
+        if (scenes[nextIdx]) {
+          handleSelectScene(scenes[nextIdx].id);
+        }
+        return;
+      }
+
+      if (e.code === 'KeyW' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        const warned = scenes.filter((s) => s.warnings && s.warnings.length > 0);
+        if (warned.length === 0) return;
+        e.preventDefault();
+        const curIdx = scenes.findIndex((s) => s.id === selectedSceneId);
+        const nextWarned =
+          scenes.slice(curIdx + 1).find((s) => s.warnings && s.warnings.length > 0) || warned[0];
+        if (nextWarned) {
+          handleSelectScene(nextWarned.id);
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [scenes.length, isPlaying, currentTime, stopPlayback, startPlaybackFrom]);
+  }, [scenes, selectedSceneId, isPlaying, currentTime, stopPlayback, startPlaybackFrom, handleSelectScene]);
 
   // Generate voiceover for a single scene via /api/tts
   const generateSceneVoiceover = useCallback(
@@ -1841,6 +1873,12 @@ export default function App() {
               onResolutionChange={setExportResolution}
               onFpsChange={setExportFps}
               onQualityChange={setExportQuality}
+              preflight={{
+                sceneCount: syncedScenes.length,
+                warningCount: syncedScenes.filter((s) => s.warnings && s.warnings.length > 0).length,
+                missingAudioCount: syncedScenes.filter((s) => !s.audioUrl && !s.audioDuration).length,
+                totalDurationSec: totalDuration,
+              }}
             />
           )}
           {scenes.length > 0 ? (
@@ -2110,12 +2148,24 @@ export default function App() {
                 return false;
               });
               if (hookScenes.length > 0) {
+                setFullTimelineSnapshot({ scenes, aspectRatio });
                 setAspectRatio('9:16');
                 setScenes(hookScenes);
                 setSelectedSceneId(hookScenes[0].id);
                 addDebugLog('Shorts', `Spun off ${hookScenes.length} hook scenes (~${acc.toFixed(0)}s) into 9:16 vertical format.`);
               }
             }}
+            onRestoreFullVideo={
+              fullTimelineSnapshot
+                ? () => {
+                    setScenes(fullTimelineSnapshot.scenes);
+                    setAspectRatio(fullTimelineSnapshot.aspectRatio);
+                    setSelectedSceneId(fullTimelineSnapshot.scenes[0]?.id ?? null);
+                    setFullTimelineSnapshot(null);
+                    addDebugLog('Shorts', 'Restored full timeline snapshot.');
+                  }
+                : undefined
+            }
           />
         </main>
       </div>

@@ -24,6 +24,7 @@ interface TimelineStripProps {
   onDeleteScene: (sceneId: string) => void;
   onMoveScene: (sceneId: string, dir: -1 | 1) => void;
   onSpinOffShort?: () => void;
+  onRestoreFullVideo?: () => void;
 }
 
 function formatTotalRuntime(sec: number): string {
@@ -72,6 +73,7 @@ export function TimelineStrip({
   onDeleteScene,
   onMoveScene,
   onSpinOffShort,
+  onRestoreFullVideo,
 }: TimelineStripProps) {
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
   const [showWarningsOnly, setShowWarningsOnly] = useState(false);
@@ -121,6 +123,16 @@ export function TimelineStrip({
                 !
               </span>
               <span>{showWarningsOnly ? `Showing Warnings (${warningCount})` : `Warnings (${warningCount})`}</span>
+            </button>
+          )}
+          {onRestoreFullVideo && (
+            <button
+              type="button"
+              onClick={onRestoreFullVideo}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium text-emerald-300 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 transition-colors whitespace-nowrap"
+              title="Restore full timeline from before Spin Off Short"
+            >
+              <span>Restore Full Video</span>
             </button>
           )}
           {onSpinOffShort && scenes.length > 3 && (

@@ -9,6 +9,7 @@ import {
   THUMB_H,
   THUMB_MAX_BYTES,
   THUMB_W,
+  checkThumbnailFrameContrast,
   checkThumbnailText,
   encodeJpegUnder,
   layoutHeadline,
@@ -283,7 +284,44 @@ export function ThumbnailFramePicker({ scenes, imageCache, title, script, sugges
 
   const searchQuery = encodeURIComponent((headline.trim() || title || '').replace(/[^\p{L}\p{N} ]/gu, ' ').trim());
 
-  const checks = useMemo(() => checkThumbnailText(deferredHeadline, script), [deferredHeadline, script]);
+  const frameContrastChecks = useMemo(() => {
+    const idx = Math.min(selected, Math.max(0, bases.length - 1));
+    const base = bases[idx];
+    if (!base) return [];
+    try {
+      const sampleW = 64;
+      const sampleH = 36;
+      const probe = document.createElement('canvas');
+      probe.width = sampleW;
+      probe.height = sampleH;
+      const pctx = probe.getContext('2d');
+      if (!pctx) return [];
+      pctx.drawImage(base, 0, 0, sampleW, sampleH);
+      const data = pctx.getImageData(0, 0, sampleW, sampleH).data;
+      const count = sampleW * sampleH;
+      let sum = 0;
+      const lumas = new Float32Array(count);
+      for (let i = 0; i < count; i++) {
+        const l = 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
+        lumas[i] = l;
+        sum += l;
+      }
+      const avg = sum / count;
+      let variance = 0;
+      for (let i = 0; i < count; i++) {
+        const d = lumas[i] - avg;
+        variance += d * d;
+      }
+      return checkThumbnailFrameContrast(avg, Math.sqrt(variance / count));
+    } catch {
+      return [];
+    }
+  }, [bases, selected, version]);
+
+  const checks = useMemo(
+    () => [...checkThumbnailText(deferredHeadline, script), ...frameContrastChecks],
+    [deferredHeadline, script, frameContrastChecks],
+  );
 
   const handleFind = () => {
     if (scenes.length === 0) return;
