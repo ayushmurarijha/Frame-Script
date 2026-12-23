@@ -26,6 +26,12 @@ import {
 import { getStickmanPalette, renderStickmanPanel } from './stickmanRenderer';
 import { renderStoryMotionScene } from './storyMotionRenderer';
 import { renderSubtitles } from './subtitleRenderer';
+import {
+  extractDominantAccentColor,
+  getLogoWithoutWhiteBox,
+  getSmartFaceFocalPoint,
+} from '../utils/visualIntelligence';
+import { resolveFirstAppearanceLowerThird } from '../utils/motionTemplatesData';
 
 export function getCanvasDimensions(
   aspectRatio: AspectRatio,
@@ -139,7 +145,11 @@ function drawPhotoPanel(
   const { x, y, w, h } = rect;
   const resScale = getResScale(ctx, w, h);
   const mood: CinematicMood = scene.cinematicMood || (mode === 'cinematic' ? 'teal-amber' : 'golden-epic');
-  const focalBiasY = mode === 'celebrity' ? 0.24 : 0.44;
+  const smartFocal = img ? getSmartFaceFocalPoint(img, mode) : { x: 0.5, y: mode === 'celebrity' ? 0.24 : 0.44, hasFace: false };
+  const focalBiasY = smartFocal.y;
+  const isLocalEntityLogo = Boolean(scene.selectedPhotoUrl && scene.selectedPhotoUrl.includes('/assets/entities/'));
+  const cleanedLogo = img && isLocalEntityLogo ? getLogoWithoutWhiteBox(img) : null;
+  const photoAccent = extractDominantAccentColor(img);
 
   ctx.save();
   ctx.beginPath();
@@ -159,10 +169,12 @@ function drawPhotoPanel(
     // never flips a full-bleed preview photo into a framed inset card.
     const refW = w / resScale;
     const refH = h / resScale;
+    const isVerticalInLandscape = imgRatio < 0.95 && boxRatio > 1.25;
     const severeMismatch =
-      mode === 'celebrity'
+      isVerticalInLandscape ||
+      (mode === 'celebrity'
         ? imgRatio / boxRatio < 0.65 || imgRatio / boxRatio > 1.8
-        : imgRatio / boxRatio < 0.52 || imgRatio / boxRatio > 2.15;
+        : imgRatio / boxRatio < 0.52 || imgRatio / boxRatio > 2.15);
     const wouldBlurFullBleed =
       Math.max(refW / img.naturalWidth, refH / img.naturalHeight) > 1.52;
 
@@ -213,7 +225,10 @@ function drawPhotoPanel(
       drawSeamlessCoverImage(ctx, img, fx, fy, fw, fh, cam, focalBiasY);
       ctx.restore();
 
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+      if (cleanedLogo) {
+        ctx.drawImage(cleanedLogo, fx, fy, fw, fh);
+      }
+      ctx.strokeStyle = photoAccent ? `${photoAccent}88` : 'rgba(255, 255, 255, 0.22)';
       ctx.lineWidth = 1.5 * resScale;
       drawRoundedRectPath(ctx, fx, fy, fw, fh, cornerR);
       ctx.stroke();
@@ -1003,6 +1018,64 @@ export function renderTimelineFrame(
     totalDur > 25 && totalDur - currentTime <= 15,
   );
 
+  // Auto 3-second Lower-Third Nameplate the first time a named person appears
+  const lowerThird = resolveFirstAppearanceLowerThird(scenes, activeIdx);
+  if (lowerThird && localTime >= 0.25 && localTime <= 3.45) {
+    const ltIn = clamp((localTime - 0.25) / 0.28, 0, 1);
+    const ltOut = localTime > 3.1 ? clamp((3.45 - localTime) / 0.35, 0, 1) : 1;
+    const ltAlpha = Math.min(ltIn, ltOut);
+    if (ltAlpha > 0.01) {
+      ctx.save();
+      const ltScale = Math.min(width, height) / 720;
+      const padX = Math.round(28 * ltScale);
+      const baseY = Math.round(height * 0.76);
+      const nameSize = Math.round(20 * ltScale);
+      const roleSize = Math.round(13 * ltScale);
+      ctx.font = `700 ${nameSize}px "Bricolage Grotesque", sans-serif`;
+      const nameW = ctx.measureText(lowerThird.name).width;
+      ctx.font = `500 ${roleSize}px "Plus Jakarta Sans", sans-serif`;
+      const roleW = ctx.measureText(lowerThird.role).width;
+      const boxW = Math.max(nameW, roleW) + Math.round(34 * ltScale);
+      const boxH = Math.round(52 * ltScale);
+      const bx = padX - (1 - ltIn) * Math.round(24 * ltScale);
+
+      ctx.globalAlpha = ltAlpha;
+      ctx.fillStyle = 'rgba(10, 14, 20, 0.86)';
+      drawRoundedRectPath(ctx, bx, baseY - boxH, boxW, boxH, Math.round(7 * ltScale));
+      ctx.fill();
+      ctx.fillStyle = subtitles.accentColor || '#F59E0B';
+      ctx.fillRect(bx, baseY - boxH, Math.round(4 * ltScale), boxH);
+
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = `700 ${nameSize}px "Bricolage Grotesque", sans-serif`;
+      ctx.fillText(lowerThird.name, bx + Math.round(14 * ltScale), baseY - boxH + Math.round(8 * ltScale));
+      ctx.fillStyle = '#CBD5E1';
+      ctx.font = `500 ${roleSize}px "Plus Jakarta Sans", sans-serif`;
+      ctx.fillText(lowerThird.role, bx + Math.round(14 * ltScale), baseY - boxH + Math.round(31 * ltScale));
+      ctx.restore();
+    }
+  }
+
+  // Optional Subtle Film Grain & Vignette Toggle over stock photos
+  if (subtitles.filmGrainVignette) {
+    ctx.save();
+    const vig = ctx.createRadialGradient(
+      width * 0.5,
+      height * 0.5,
+      Math.min(width, height) * 0.28,
+      width * 0.5,
+      height * 0.5,
+      Math.hypot(width, height) * 0.56,
+    );
+    vig.addColorStop(0, 'rgba(0,0,0,0)');
+    vig.addColorStop(1, 'rgba(0,0,0,0.42)');
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, width, height);
+    ctx.restore();
+  }
+
   // Optional subtle channel watermark / @handle (fades out in final 15s end-screen zone)
   const wmHandle = (subtitles.watermarkHandle || '').trim();
   const inEndScreen = totalDur > 25 && totalDur - currentTime <= 15;
@@ -1035,7 +1108,7 @@ export function renderTimelineFrame(
       let acc = 0;
       ctx.fillStyle = 'rgba(10, 12, 16, 0.75)';
       for (let i = 0; i < scenes.length - 1; i++) {
-        acc += Math.max(0.5, scenes[i].audioDuration || scenes[i].estimatedDuration || 3);
+        acc += Math.max(0.5, scenes[i].duration || 3);
         const tickX = Math.round((acc / totalDur) * width);
         ctx.fillRect(tickX, 0, 2, barH);
       }

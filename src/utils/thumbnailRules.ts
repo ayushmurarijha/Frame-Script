@@ -133,8 +133,8 @@ export function pickBigNumber(...texts: Array<string | undefined>): string {
 }
 
 /** Checks sampled frame luminance (0-255) and contrast std-dev for mobile thumbnail legibility. */
-export function checkThumbnailFrameContrast(avgLuma: number, contrastStdDev: number): ThumbnailNote[] {
-  const notes: ThumbnailNote[] = [];
+export function checkThumbnailFrameContrast(avgLuma: number, contrastStdDev: number): TextCheck[] {
+  const notes: TextCheck[] = [];
   if (avgLuma < 40) {
     notes.push({
       severity: 'warn',

@@ -2,7 +2,7 @@ export type AspectRatio = '16:9' | '9:16' | '1:1';
 
 export type ExportResolution = '360p' | '480p' | '720p' | '1080p' | '1440p' | '2160p';
 
-export type ExportFps = 24 | 30 | 60;
+export type ExportFps = 15 | 24 | 30 | 60;
 
 /** Encoder quality preset: trades render time and file size for fidelity. */
 export type ExportQuality = 'draft' | 'low' | 'standard' | 'high' | 'max';
@@ -15,6 +15,12 @@ export type VisualType =
   | 'split'
   | 'stat-card'
   | 'ai-art';
+
+export type StoryboardTonePreset =
+  | 'documentary'
+  | 'fast-explainer'
+  | 'finance-breakdown'
+  | 'sports-drama';
 
 export type VisualStylePresetId =
   | 'auto'
@@ -36,7 +42,13 @@ export type StoryMotionTemplate =
   | 'parallax-diorama'
   | 'journey-map'
   | 'growth-curve'
+  | 'bar-line-chart'
+  | 'pie-donut'
   | 'timeline-reel'
+  | 'news-clipping'
+  | 'before-after-wipe'
+  | 'social-quote'
+  | 'bullet-reveal'
   | 'kinetic-beats'
   | 'versus-clash'
   | 'photo-collage-drift'
@@ -61,6 +73,8 @@ export interface StoryMotionConfig {
   metricEnd?: string;
   routeFrom?: string;
   routeTo?: string;
+  chartData?: string; // JSON array or "2021: 20, 2022: 45, 2023: 80"
+  quoteAuthor?: string; // e.g. "@mukeshambani · Chairman, Reliance"
   intensity?: MotionIntensity;
 }
 
@@ -140,6 +154,13 @@ export type SubtitlePreset = 'creator-pop' | 'broadcast-box' | 'cinema-classic' 
 export type SubtitlePosition = 'bottom' | 'middle' | 'top';
 
 export type SubtitleSize = 'small' | 'medium' | 'large';
+export type SubtitleFontFamily =
+  | 'Plus Jakarta Sans'
+  | 'Montserrat'
+  | 'Poppins'
+  | 'Inter'
+  | 'Bebas Neue'
+  | 'Noto Sans Devanagari';
 
 export interface CelebrityPhotoCandidate {
   url: string;
@@ -186,6 +207,7 @@ export interface SceneItem {
   imageSource?: 'ai' | 'wikimedia' | 'upload';
   photoCaption: string;
   selectedPhotoUrl: string;
+  videoUrl?: string; // optional looping muted .mp4 stock B-roll clip
   photoCandidates: CelebrityPhotoCandidate[];
   stickman: StickmanConfig;
   cameraMotion: CameraMotion;
@@ -201,6 +223,16 @@ export interface SceneItem {
   audioError?: string;
   wordTimings?: WordTiming[]; // exact speech-locked word timestamps in seconds
   transcriptChunks?: TranscriptChunk[]; // real-time model output transcription anchors
+  speechRate?: number; // per-scene speaking speed multiplier (0.85..1.25, default 1.0)
+  voiceNameOverride?: VoiceName; // optional second speaker voice for dialogue/quotes
+  waveformPeaks?: number[]; // compact 24-bar audio waveform peaks for timeline card preview
+  voiceTakes?: Array<{
+    id: string;
+    audioBase64: string;
+    duration: number;
+    createdAt: string;
+    label: string;
+  }>;
 }
 
 export interface SubtitleSettings {
@@ -213,7 +245,14 @@ export interface SubtitleSettings {
   uppercase: boolean;
   syncOffsetMs: number; // fine-tune audio/subtitle offset in ms (-400..+400)
   watermarkHandle?: string; // optional subtle corner @handle overlay
+  filmGrainVignette?: boolean; // toggle subtle 35mm grain & vignette over stock photos
+  fontFamily?: SubtitleFontFamily; // curated Google Font family
+  frostedGlass?: boolean; // optional blurred frosted-glass backdrop behind broadcast-box
+  emojiPopups?: boolean; // optional vector emoji pop-ups above key words in 9:16 Shorts
 }
+
+export type AmbiencePreset = 'none' | 'stadium' | 'office' | 'rain';
+export type VoiceEqPreset = 'none' | 'podcast-warmth' | 'crisp-documentary' | 'broadcast-punch';
 
 export interface AudioSettings {
   voicePersonaId: string;
@@ -227,6 +266,12 @@ export interface AudioSettings {
   sfxEnabled: boolean;
   sfxVolume: number; // 0 to 1
   customMusicName: string | null;
+  chapterMoodsEnabled?: boolean;
+  chapterMoods?: [MusicMood, MusicMood, MusicMood];
+  beatSyncCuts?: boolean;
+  ambiencePreset?: AmbiencePreset;
+  silenceBetweenScenesMs?: number; // 0 to 400ms global breathing room between scenes
+  voiceEqPreset?: VoiceEqPreset;
 }
 
 export type NarratorAvatarPresetId = 'aarav' | 'meera' | 'devon' | 'illustrated' | 'custom';

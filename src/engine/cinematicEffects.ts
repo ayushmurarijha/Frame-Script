@@ -1,5 +1,5 @@
-import { splitCalloutParts } from './metricText';
-import type { CinematicMood } from '../types/video';
+import { splitCalloutParts } from './metricText.ts';
+import type { CinematicMood } from '../types/video.ts';
 
 export interface CinematicGradeProfile {
   baseDark: string;

@@ -5,10 +5,11 @@ import type {
   SceneItem,
   StoryMotionConfig,
   StoryMotionTemplate,
-} from '../types/video';
-import { resolveMetricTrend } from './metricText';
-import { getCachedBlurredBackdrop, getCinematicGrade } from './cinematicEffects';
-import { computeSpeechMotionState, type SpeechMotionState } from './speechMotionSync';
+} from '../types/video.ts';
+import { resolveMetricTrend } from './metricText.ts';
+import { getCachedBlurredBackdrop, getCinematicGrade } from './cinematicEffects.ts';
+import { computeSpeechMotionState, type SpeechMotionState } from './speechMotionSync.ts';
+import { parseChartDataPoints, parsePieSlices } from '../utils/motionTemplatesData.ts';
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
@@ -1848,6 +1849,522 @@ function renderSpotlightReveal(
 /**
  * Main entry point: renders any Moving Visual Storytelling scene at crisp 60fps.
  */
+
+/* ============================================================================
+ * 9. ANIMATED BAR & LINE CHART RENDERER (Multi-point JSON / KV data arrays)
+ * ========================================================================== */
+function renderBarLineChart(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  cfg: StoryMotionConfig,
+  mood: CinematicMood,
+  sync: SpeechMotionState,
+  timeSec: number,
+  primaryImg: HTMLImageElement | null,
+) {
+  const resScale = getResScale(w, h);
+  const sc = (v: number) => v * resScale;
+  const grade = getCinematicGrade(mood);
+  drawStoryBackdrop(ctx, w, h, mood, timeSec, primaryImg, 0.14);
+
+  const pts = parseChartDataPoints(cfg.chartData, cfg.beats);
+  const maxVal = Math.max(1, ...pts.map((p) => Math.abs(p.value)));
+  const chartX = w * 0.1;
+  const chartW = w * 0.8;
+  const chartTop = h * 0.25;
+  const chartBottom = h * 0.68;
+  const chartH = chartBottom - chartTop;
+  const prog = easeInOutCubic(sync.speechProgress);
+
+  // Headline
+  ctx.save();
+  const hSize = Math.round(clamp(Math.min(w, h) * 0.05, sc(20), sc(38)));
+  ctx.font = `700 ${hSize}px "Bricolage Grotesque", "Plus Jakarta Sans", sans-serif`;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.fillText(cfg.headline, chartX, h * 0.08, chartW);
+  ctx.restore();
+
+  // Horizontal gridlines
+  ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+  ctx.lineWidth = sc(1);
+  for (let i = 0; i <= 4; i++) {
+    const gy = chartTop + (chartH * i) / 4;
+    ctx.beginPath();
+    ctx.moveTo(chartX, gy);
+    ctx.lineTo(chartX + chartW, gy);
+    ctx.stroke();
+  }
+
+  const slotW = chartW / Math.max(1, pts.length);
+  const barW = Math.min(sc(72), slotW * 0.48);
+  const linePts: Array<{ x: number; y: number }> = [];
+
+  pts.forEach((pt, idx) => {
+    const u = idx / Math.max(1, pts.length);
+    const localEnter = easeOutCubic(clamp((prog - u * 0.55) / 0.35, 0, 1));
+    const normH = (Math.max(0, pt.value) / maxVal) * chartH * 0.9 * localEnter;
+    const cx = chartX + idx * slotW + slotW * 0.5;
+    const by = chartBottom - normH;
+    linePts.push({ x: cx, y: by });
+
+    const bGrad = ctx.createLinearGradient(0, by, 0, chartBottom);
+    bGrad.addColorStop(0, grade.accent);
+    bGrad.addColorStop(1, 'rgba(255,255,255,0.06)');
+    ctx.fillStyle = bGrad;
+    drawRoundedRectPath(ctx, cx - barW / 2, by, barW, Math.max(sc(2), normH), sc(6));
+    ctx.fill();
+
+    // Value label above bar
+    ctx.font = `700 ${Math.round(sc(13))}px "JetBrains Mono", monospace`;
+    ctx.fillStyle = '#F8FAFC';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    if (localEnter > 0.2) {
+      ctx.fillText(String(Math.round(pt.value * localEnter)), cx, by - sc(6));
+    }
+
+    // X-axis label
+    ctx.font = `600 ${Math.round(sc(12))}px "Plus Jakarta Sans", sans-serif`;
+    ctx.fillStyle = 'rgba(203,213,225,0.82)';
+    ctx.textBaseline = 'top';
+    ctx.fillText(pt.label.slice(0, 12), cx, chartBottom + sc(10));
+  });
+
+  // Animated trend line connecting bar peaks
+  if (linePts.length >= 2) {
+    ctx.save();
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.lineWidth = sc(2.6);
+    ctx.shadowColor = grade.accent;
+    ctx.shadowBlur = sc(12);
+    ctx.beginPath();
+    linePts.forEach((p, idx) => {
+      if (idx === 0) ctx.moveTo(p.x, p.y);
+      else ctx.lineTo(p.x, p.y);
+    });
+    ctx.stroke();
+    linePts.forEach((p) => {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, sc(4.5), 0, Math.PI * 2);
+      ctx.fill();
+    });
+    ctx.restore();
+  }
+}
+
+/* ============================================================================
+ * 10. PIE / DONUT BREAKDOWN TEMPLATE (Animated Arc Sweeps)
+ * ========================================================================== */
+function renderPieDonut(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  cfg: StoryMotionConfig,
+  mood: CinematicMood,
+  sync: SpeechMotionState,
+  timeSec: number,
+  primaryImg: HTMLImageElement | null,
+) {
+  const resScale = getResScale(w, h);
+  const sc = (v: number) => v * resScale;
+  drawStoryBackdrop(ctx, w, h, mood, timeSec, primaryImg, 0.14);
+
+  const slices = parsePieSlices(cfg.chartData, cfg.beats);
+  const total = Math.max(1, slices.reduce((s, x) => s + x.value, 0));
+  const sweepProgress = easeInOutCubic(sync.speechProgress);
+
+  // Headline
+  const hSize = Math.round(clamp(Math.min(w, h) * 0.05, sc(20), sc(38)));
+  ctx.font = `700 ${hSize}px "Bricolage Grotesque", "Plus Jakarta Sans", sans-serif`;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  ctx.fillText(cfg.headline, w * 0.5, h * 0.08, w * 0.84);
+
+  const isWide = w >= h;
+  const cx = isWide ? w * 0.36 : w * 0.5;
+  const cy = isWide ? h * 0.5 : h * 0.4;
+  const radius = Math.min(w, h) * (isWide ? 0.23 : 0.19);
+  const thickness = radius * 0.36;
+
+  let startAngle = -Math.PI / 2;
+  const maxSweep = Math.PI * 2 * Math.max(0.05, sweepProgress);
+  let sweptSoFar = 0;
+
+  slices.forEach((slice) => {
+    const sliceAngle = (slice.value / total) * Math.PI * 2;
+    const drawAngle = Math.max(0, Math.min(sliceAngle, maxSweep - sweptSoFar));
+    if (drawAngle > 0.005) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(cx, cy, radius, startAngle, startAngle + drawAngle);
+      ctx.strokeStyle = slice.color;
+      ctx.lineWidth = thickness;
+      ctx.lineCap = 'butt';
+      ctx.stroke();
+      ctx.restore();
+    }
+    startAngle += sliceAngle;
+    sweptSoFar += sliceAngle;
+  });
+
+  // Center metric
+  ctx.font = `700 ${Math.round(sc(22))}px "Bricolage Grotesque", sans-serif`;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(cfg.metricEnd || '100%', cx, cy);
+
+  // Legend list
+  const legX = isWide ? w * 0.6 : w * 0.16;
+  const legY = isWide ? h * 0.34 : h * 0.62;
+  const rowH = sc(34);
+  slices.forEach((slice, idx) => {
+    const ry = legY + idx * rowH;
+    const pct = Math.round((slice.value / total) * 100);
+    ctx.fillStyle = slice.color;
+    drawRoundedRectPath(ctx, legX, ry - sc(7), sc(14), sc(14), sc(3));
+    ctx.fill();
+    ctx.font = `600 ${Math.round(sc(15))}px "Plus Jakarta Sans", sans-serif`;
+    ctx.fillStyle = '#F8FAFC';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`${slice.label} — ${pct}%`, legX + sc(22), ry);
+  });
+}
+
+/* ============================================================================
+ * 11. NEWSPAPER / HEADLINE CLIPPING CARD (Yellow Marker Sweep)
+ * ========================================================================== */
+function renderNewsClipping(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  cfg: StoryMotionConfig,
+  mood: CinematicMood,
+  sync: SpeechMotionState,
+  timeSec: number,
+  primaryImg: HTMLImageElement | null,
+) {
+  const resScale = getResScale(w, h);
+  const sc = (v: number) => v * resScale;
+  drawStoryBackdrop(ctx, w, h, mood, timeSec, primaryImg, 0.22);
+
+  const enter = easeOutCubic(clamp((timeSec - sync.firstVoicedSec + 0.05) / 0.25, 0, 1));
+  const cardW = Math.min(w * 0.78, sc(760));
+  const cardH = Math.min(h * 0.56, sc(380));
+  const cx = w * 0.5;
+  const cy = h * 0.45;
+
+  ctx.save();
+  ctx.translate(cx, cy + (1 - enter) * sc(24));
+  ctx.rotate(-0.015 + Math.sin(timeSec * 0.6) * 0.004);
+  ctx.globalAlpha = enter;
+
+  // Vintage newsprint card
+  ctx.shadowColor = 'rgba(0,0,0,0.68)';
+  ctx.shadowBlur = sc(36);
+  ctx.shadowOffsetY = sc(16);
+  ctx.fillStyle = '#F4EFE4';
+  drawRoundedRectPath(ctx, -cardW / 2, -cardH / 2, cardW, cardH, sc(6));
+  ctx.fill();
+  ctx.shadowBlur = 0;
+
+  // Masthead bar
+  ctx.fillStyle = '#18181B';
+  ctx.fillRect(-cardW / 2 + sc(28), -cardH / 2 + sc(22), cardW - sc(56), sc(3));
+  ctx.font = `700 ${Math.round(sc(12))}px "JetBrains Mono", monospace`;
+  ctx.fillStyle = '#52525B';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.fillText('ARCHIVAL PRESS CLIPPING', -cardW / 2 + sc(28), -cardH / 2 + sc(32));
+  ctx.textAlign = 'right';
+  ctx.fillText(cfg.metricStart || 'SPECIAL REPORT', cardW / 2 - sc(28), -cardH / 2 + sc(32));
+
+  // Headline
+  const hSize = Math.round(clamp(cardW * 0.056, sc(20), sc(38)));
+  ctx.font = `800 ${hSize}px Georgia, "Times New Roman", serif`;
+  ctx.fillStyle = '#111827';
+  ctx.textAlign = 'left';
+  const hLines = wrapLines(ctx, cfg.headline, cardW - sc(56), 2);
+  hLines.forEach((ln, idx) => {
+    ctx.fillText(ln, -cardW / 2 + sc(28), -cardH / 2 + sc(60) + idx * hSize * 1.15);
+  });
+
+  // Key phrase with animated yellow marker sweep
+  const keyPhrase = cfg.beats[0] || cfg.metricEnd || 'Key turning point revealed in official filings.';
+  const bodyY = -cardH / 2 + sc(76) + hLines.length * hSize * 1.15;
+  const bSize = Math.round(clamp(cardW * 0.032, sc(14), sc(22)));
+  ctx.font = `600 ${bSize}px Georgia, serif`;
+  const bLines = wrapLines(ctx, keyPhrase, cardW - sc(64), 3);
+  const sweepT = easeOutCubic(clamp(sync.speechProgress / 0.65, 0, 1));
+
+  bLines.forEach((ln, idx) => {
+    const ly = bodyY + idx * bSize * 1.45;
+    const lw = ctx.measureText(ln).width + sc(12);
+    const lineSweep = clamp((sweepT * bLines.length) - idx, 0, 1);
+    if (lineSweep > 0.01) {
+      ctx.fillStyle = 'rgba(250, 204, 21, 0.68)';
+      ctx.fillRect(-cardW / 2 + sc(26), ly - sc(2), lw * lineSweep, bSize + sc(6));
+    }
+    ctx.fillStyle = '#1F2937';
+    ctx.fillText(ln, -cardW / 2 + sc(30), ly);
+  });
+
+  ctx.restore();
+}
+
+/* ============================================================================
+ * 12. SPLIT-SCREEN "BEFORE VS AFTER" WIPE (Animated Vertical Divider)
+ * ========================================================================== */
+function renderBeforeAfterWipe(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  cfg: StoryMotionConfig,
+  mood: CinematicMood,
+  sync: SpeechMotionState,
+  timeSec: number,
+  scenePhotos: HTMLImageElement[],
+) {
+  const resScale = getResScale(w, h);
+  const sc = (v: number) => v * resScale;
+  const grade = getCinematicGrade(mood);
+  const wipeT = easeInOutCubic(clamp(sync.speechProgress, 0.08, 0.92));
+  const dividerX = w * wipeT;
+
+  const imgBefore = scenePhotos[0] ?? null;
+  const imgAfter = scenePhotos[1] ?? scenePhotos[0] ?? null;
+
+  // Right side (AFTER)
+  ctx.save();
+  if (imgAfter && imgAfter.complete && imgAfter.naturalWidth > 0) {
+    drawCoverImage(ctx, imgAfter, 0, 0, w, h, 1.06, 0, 0, 0.35);
+    ctx.fillStyle = 'rgba(9,12,18,0.42)';
+    ctx.fillRect(0, 0, w, h);
+  } else {
+    drawStoryBackdrop(ctx, w, h, mood, timeSec, null, 0);
+  }
+  ctx.restore();
+
+  // Left side (BEFORE) clipped to dividerX
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, dividerX, h);
+  ctx.clip();
+  if (imgBefore && imgBefore.complete && imgBefore.naturalWidth > 0) {
+    ctx.filter = 'grayscale(0.75) contrast(1.08)';
+    drawCoverImage(ctx, imgBefore, 0, 0, w, h, 1.04, 0, 0, 0.35);
+    ctx.filter = 'none';
+    ctx.fillStyle = 'rgba(10,14,22,0.52)';
+    ctx.fillRect(0, 0, w, h);
+  } else {
+    ctx.fillStyle = '#111827';
+    ctx.fillRect(0, 0, w, h);
+  }
+  ctx.restore();
+
+  // Divider line + handle
+  ctx.save();
+  ctx.strokeStyle = grade.accent;
+  ctx.lineWidth = sc(3.5);
+  ctx.beginPath();
+  ctx.moveTo(dividerX, 0);
+  ctx.lineTo(dividerX, h);
+  ctx.stroke();
+
+  ctx.fillStyle = '#0B0F16';
+  ctx.beginPath();
+  ctx.arc(dividerX, h * 0.46, sc(18), 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = `700 ${Math.round(sc(12))}px monospace`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('↔', dividerX, h * 0.46);
+  ctx.restore();
+
+  // Before / After labels
+  const lblSize = Math.round(sc(18));
+  ctx.font = `700 ${lblSize}px "Bricolage Grotesque", sans-serif`;
+  ctx.fillStyle = '#E2E8F0';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.fillText(cfg.metricStart || 'BEFORE', w * 0.05, h * 0.12);
+
+  ctx.fillStyle = grade.accent;
+  ctx.textAlign = 'right';
+  ctx.fillText(cfg.metricEnd || 'AFTER', w * 0.95, h * 0.12);
+}
+
+/* ============================================================================
+ * 13. TWEET / SOCIAL POST QUOTE CARD (Verified-style Quote Mockup)
+ * ========================================================================== */
+function renderSocialQuote(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  cfg: StoryMotionConfig,
+  mood: CinematicMood,
+  sync: SpeechMotionState,
+  timeSec: number,
+  primaryImg: HTMLImageElement | null,
+) {
+  const resScale = getResScale(w, h);
+  const sc = (v: number) => v * resScale;
+  drawStoryBackdrop(ctx, w, h, mood, timeSec, primaryImg, 0.2);
+
+  const enter = easeOutBack(clamp((timeSec - sync.firstVoicedSec + 0.05) / 0.25, 0, 1));
+  const cardW = Math.min(w * 0.74, sc(680));
+  const cardH = Math.min(h * 0.48, sc(320));
+  const cx = w * 0.5;
+  const cy = h * 0.44;
+
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.scale(0.92 + 0.08 * enter, 0.92 + 0.08 * enter);
+  ctx.globalAlpha = clamp(enter, 0, 1);
+
+  ctx.shadowColor = 'rgba(0,0,0,0.65)';
+  ctx.shadowBlur = sc(34);
+  ctx.shadowOffsetY = sc(14);
+  ctx.fillStyle = '#141923';
+  drawRoundedRectPath(ctx, -cardW / 2, -cardH / 2, cardW, cardH, sc(16));
+  ctx.fill();
+  ctx.shadowBlur = 0;
+
+  ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+  ctx.lineWidth = sc(1.5);
+  drawRoundedRectPath(ctx, -cardW / 2, -cardH / 2, cardW, cardH, sc(16));
+  ctx.stroke();
+
+  // Avatar circle + Author name + Verified badge
+  const avX = -cardW / 2 + sc(44);
+  const avY = -cardH / 2 + sc(46);
+  ctx.fillStyle = '#38BDF8';
+  ctx.beginPath();
+  ctx.arc(avX, avY, sc(20), 0, Math.PI * 2);
+  ctx.fill();
+  const authorRaw = (cfg.quoteAuthor || cfg.headline || 'Public Statement').trim();
+  const authorParts = authorRaw.split('·').map((s) => s.trim());
+  const authorName = authorParts[0] || 'Analyst';
+  const authorHandle = authorParts[1] || '@verified';
+
+  ctx.fillStyle = '#0F172A';
+  ctx.font = `700 ${Math.round(sc(18))}px "Plus Jakarta Sans", sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(authorName.charAt(0).toUpperCase(), avX, avY + sc(1));
+
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = `700 ${Math.round(sc(16))}px "Plus Jakarta Sans", sans-serif`;
+  ctx.fillText(authorName, avX + sc(30), avY - sc(8));
+
+  // Blue verified checkmark dot
+  const nameW = ctx.measureText(authorName).width;
+  ctx.fillStyle = '#38BDF8';
+  ctx.beginPath();
+  ctx.arc(avX + sc(38) + nameW, avY - sc(8), sc(7), 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#0F172A';
+  ctx.font = `700 ${Math.round(sc(10))}px sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.fillText('✓', avX + sc(38) + nameW, avY - sc(7.5));
+
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#94A3B8';
+  ctx.font = `500 ${Math.round(sc(12))}px "JetBrains Mono", monospace`;
+  ctx.fillText(authorHandle, avX + sc(30), avY + sc(11));
+
+  // Quote body
+  const quoteText = `"${(cfg.beats[0] || cfg.headline).replace(/^["']|["']$/g, '')}"`;
+  const qSize = Math.round(clamp(cardW * 0.038, sc(16), sc(26)));
+  ctx.font = `600 ${qSize}px "Plus Jakarta Sans", sans-serif`;
+  ctx.fillStyle = '#F8FAFC';
+  const qLines = wrapLines(ctx, quoteText, cardW - sc(56), 4);
+  qLines.forEach((ln, idx) => {
+    ctx.fillText(ln, -cardW / 2 + sc(28), -cardH / 2 + sc(96) + idx * qSize * 1.35);
+  });
+
+  ctx.restore();
+}
+
+/* ============================================================================
+ * 14. ANIMATED BULLET-LIST REVEAL (Synced to Spoken Timestamps)
+ * ========================================================================== */
+function renderBulletReveal(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  cfg: StoryMotionConfig,
+  mood: CinematicMood,
+  sync: SpeechMotionState,
+  timeSec: number,
+  primaryImg: HTMLImageElement | null,
+) {
+  const resScale = getResScale(w, h);
+  const sc = (v: number) => v * resScale;
+  const grade = getCinematicGrade(mood);
+  drawStoryBackdrop(ctx, w, h, mood, timeSec, primaryImg, 0.16);
+
+  const marginX = w * 0.1;
+  const hSize = Math.round(clamp(Math.min(w, h) * 0.052, sc(20), sc(38)));
+  ctx.font = `700 ${hSize}px "Bricolage Grotesque", "Plus Jakarta Sans", sans-serif`;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.fillText(cfg.headline, marginX, h * 0.1, w * 0.8);
+
+  const bullets = cfg.beats.length > 0 ? cfg.beats.slice(0, 4) : ['Key Takeaway 1', 'Key Takeaway 2', 'Key Takeaway 3'];
+  const startY = h * 0.25;
+  const rowGap = Math.min(sc(74), (h * 0.46) / Math.max(1, bullets.length));
+  const bSize = Math.round(clamp(Math.min(w, h) * 0.032, sc(15), sc(24)));
+
+  bullets.forEach((item, idx) => {
+    const win = sync.beatWindows[Math.min(idx, sync.beatWindows.length - 1)];
+    const revealStart = win ? Math.max(0, win.startSec - 0.05) : 0;
+    const t = easeOutCubic(clamp((timeSec - revealStart) / 0.22, 0, 1));
+    if (t <= 0.01) return;
+
+    const ry = startY + idx * rowGap;
+    const slideX = (1 - t) * sc(24);
+    const isActive = idx === sync.activeBeatIdx;
+
+    ctx.save();
+    ctx.globalAlpha = t;
+    ctx.fillStyle = isActive ? 'rgba(20, 26, 36, 0.92)' : 'rgba(13, 17, 24, 0.72)';
+    drawRoundedRectPath(ctx, marginX + slideX, ry, w * 0.8, rowGap - sc(12), sc(10));
+    ctx.fill();
+    ctx.strokeStyle = isActive ? grade.accent : 'rgba(255,255,255,0.12)';
+    ctx.lineWidth = sc(isActive ? 2 : 1);
+    drawRoundedRectPath(ctx, marginX + slideX, ry, w * 0.8, rowGap - sc(12), sc(10));
+    ctx.stroke();
+
+    // Numbered pill
+    ctx.fillStyle = grade.accent;
+    ctx.beginPath();
+    ctx.arc(marginX + slideX + sc(26), ry + (rowGap - sc(12)) / 2, sc(13), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#0B0E13';
+    ctx.font = `700 ${Math.round(sc(13))}px "JetBrains Mono", monospace`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(String(idx + 1), marginX + slideX + sc(26), ry + (rowGap - sc(12)) / 2 + sc(0.5));
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.font = `600 ${bSize}px "Plus Jakarta Sans", sans-serif`;
+    ctx.textAlign = 'left';
+    ctx.fillText(item, marginX + slideX + sc(52), ry + (rowGap - sc(12)) / 2, w * 0.8 - sc(68));
+    ctx.restore();
+  });
+}
+
 export function renderStoryMotionScene(
   ctx: CanvasRenderingContext2D,
   width: number,
@@ -1892,6 +2409,24 @@ export function renderStoryMotionScene(
       break;
     case 'growth-curve':
       renderGrowthCurve(ctx, width, height, cfg, mood, sync, localTime, primaryImg);
+      break;
+    case 'bar-line-chart':
+      renderBarLineChart(ctx, width, height, cfg, mood, sync, localTime, primaryImg);
+      break;
+    case 'pie-donut':
+      renderPieDonut(ctx, width, height, cfg, mood, sync, localTime, primaryImg);
+      break;
+    case 'news-clipping':
+      renderNewsClipping(ctx, width, height, cfg, mood, sync, localTime, primaryImg);
+      break;
+    case 'before-after-wipe':
+      renderBeforeAfterWipe(ctx, width, height, cfg, mood, sync, localTime, scenePhotos);
+      break;
+    case 'social-quote':
+      renderSocialQuote(ctx, width, height, cfg, mood, sync, localTime, primaryImg);
+      break;
+    case 'bullet-reveal':
+      renderBulletReveal(ctx, width, height, cfg, mood, sync, localTime, primaryImg);
       break;
     case 'timeline-reel':
       renderTimelineReel(ctx, width, height, cfg, mood, sync, localTime, primaryImg);

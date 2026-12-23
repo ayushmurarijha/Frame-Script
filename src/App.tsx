@@ -28,7 +28,12 @@ import {
   VOICE_PERSONAS,
 } from './data/sampleScripts';
 import { StudioAudioController } from './engine/audioPlaybackController';
-import { exportProjectWithFfmpeg, quantizeScenesForFps } from './engine/ffmpegExporter';
+import {
+  exportProjectWithFfmpeg,
+  quantizeScenesForFps,
+  renderMasterMixWithMetrics,
+} from './engine/ffmpegExporter';
+import { applyBeatSyncedCuts, MOOD_BPM_MAP } from './utils/audioMastering';
 import {
   composeBackgroundMusic,
   decodeBase64Audio,
@@ -56,6 +61,19 @@ import {
 import { assignSfxToScenes, chapterForWordIndex } from './utils/quoteMarkup';
 import { collectSourceCues } from './utils/sourceChips';
 import { applyPacingSplits, checkPacing } from './utils/pacingCheck';
+import { computeWaveformPeaks } from './utils/voiceIntelligence';
+import {
+  applyBulkSceneUpdate,
+  deleteProjectFromDashboard,
+  loadRecentProjects,
+  mergeSceneWithNext,
+  reorderScenesById,
+  saveProjectToDashboard,
+  searchAndReplaceScenes,
+  splitSceneManually,
+  type SavedProjectSummary,
+} from './utils/timelineEditorOps';
+import { loadSavedOutroTemplate, saveOutroTemplate } from './utils/distributionTools';
 import type {
   AspectRatio,
   AudioSettings,
@@ -70,6 +88,7 @@ import type {
   SubtitleSettings,
   TranscriptChunk,
   VisualMix,
+  StoryboardTonePreset,
   VisualStylePresetId,
   VoiceName,
   WordTiming,
@@ -86,6 +105,7 @@ interface StoredPrefs {
   aspectRatio?: AspectRatio;
   visualMix?: VisualMix;
   visualStylePreset?: VisualStylePresetId;
+  tonePreset?: StoryboardTonePreset;
   customStylePrompt?: string;
   exportResolution?: ExportResolution;
   exportFps?: ExportFps;
@@ -122,6 +142,12 @@ export default function App() {
   const [visualStylePreset, setVisualStylePreset] = useState<VisualStylePresetId>(
     initialPrefs.visualStylePreset || 'auto',
   );
+  const [tonePreset, setTonePreset] = useState<StoryboardTonePreset>(
+    initialPrefs.tonePreset || 'documentary',
+  );
+  const [approvedBeatSheet, setApprovedBeatSheet] = useState<
+    Array<{ act: number; label: string; title: string; summary: string; wordCount: number }>
+  >([]);
   const [customStylePrompt, setCustomStylePrompt] = useState(
     initialPrefs.customStylePrompt || '',
   );
@@ -155,7 +181,52 @@ export default function App() {
   });
 
   // Restore the last storyboard so a refresh no longer wipes generated scenes and manual edits.
-  const [scenes, setScenes] = useState<SceneItem[]>(() => loadStoredScenes());
+  const [scenes, setScenesRaw] = useState<SceneItem[]>(() => loadStoredScenes());
+  const undoStackRef = useRef<SceneItem[][]>([]);
+  const redoStackRef = useRef<SceneItem[][]>([]);
+  const [dashboardOpen, setDashboardOpen] = useState(false);
+  const [isOffline, setIsOffline] = useState(() => (typeof navigator !== 'undefined' ? !navigator.onLine : false));
+
+  useEffect(() => {
+    const onOff = () => setIsOffline(true);
+    const onOn = () => setIsOffline(false);
+    window.addEventListener('offline', onOff);
+    window.addEventListener('online', onOn);
+    return () => {
+      window.removeEventListener('offline', onOff);
+      window.removeEventListener('online', onOn);
+    };
+  }, []);
+  const [recentProjects, setRecentProjects] = useState<SavedProjectSummary[]>(() => loadRecentProjects());
+
+  const setScenes = useCallback((updater: SceneItem[] | ((prev: SceneItem[]) => SceneItem[])) => {
+    setScenesRaw((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      if (next !== prev && prev.length > 0) {
+        undoStackRef.current = [...undoStackRef.current.slice(-29), prev];
+        redoStackRef.current = [];
+      }
+      return next;
+    });
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    if (undoStackRef.current.length === 0) return;
+    setScenesRaw((current) => {
+      const previous = undoStackRef.current.pop()!;
+      redoStackRef.current = [...redoStackRef.current.slice(-29), current];
+      return previous;
+    });
+  }, []);
+
+  const handleRedo = useCallback(() => {
+    if (redoStackRef.current.length === 0) return;
+    setScenesRaw((current) => {
+      const next = redoStackRef.current.pop()!;
+      undoStackRef.current = [...undoStackRef.current.slice(-29), current];
+      return next;
+    });
+  }, []);
   const [selectedSceneId, setSelectedSceneId] = useState<string | null>(null);
   const [youtubeKit, setYoutubeKit] = useState<YouTubeKitResult | null>(null);
   const [debugDrawerOpen, setDebugDrawerOpen] = useState(false);
@@ -192,6 +263,7 @@ export default function App() {
   const [generationStep, setGenerationStep] = useState('');
   const [generationError, setGenerationError] = useState<string | null>(null);
   const [isGeneratingVoices, setIsGeneratingVoices] = useState(false);
+  const [isRetryingPhotos, setIsRetryingPhotos] = useState(false);
   const [voiceProgressLabel, setVoiceProgressLabel] = useState('');
   const generationAbortRef = useRef<AbortController | null>(null);
 
@@ -234,6 +306,8 @@ export default function App() {
         aspectRatio,
         visualMix,
         visualStylePreset,
+    tonePreset,
+
         customStylePrompt,
         exportResolution,
         exportFps,
@@ -353,7 +427,12 @@ export default function App() {
   }, []);
 
   // Total duration (quantized to 24fps frames so preview, playback, SRT & exported MP4 share identical timing)
-  const syncedScenes = useMemo(() => quantizeScenesForFps(scenes, 24), [scenes]);
+  const syncedScenes = useMemo(() => {
+    const base = audio.beatSyncCuts
+      ? applyBeatSyncedCuts(scenes, MOOD_BPM_MAP[audio.musicMood] || 120)
+      : scenes;
+    return quantizeScenesForFps(base, 24);
+  }, [scenes, audio.beatSyncCuts, audio.musicMood]);
   const totalDuration = useMemo(
     () => syncedScenes.reduce((sum, s) => sum + Math.max(0.5, s.duration), 0),
     [syncedScenes],
@@ -546,6 +625,13 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON') return;
+
+      if ((e.metaKey || e.ctrlKey) && e.code === 'KeyZ') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
       if (scenes.length === 0) return;
 
       if (e.code === 'Space') {
@@ -566,7 +652,8 @@ export default function App() {
             ? Math.min(scenes.length - 1, curIdx < 0 ? 0 : curIdx + 1)
             : Math.max(0, curIdx < 0 ? 0 : curIdx - 1);
         if (scenes[nextIdx]) {
-          handleSelectScene(scenes[nextIdx].id);
+          setSelectedSceneId(scenes[nextIdx].id);
+          setCurrentTime(getSceneStartTime(scenes[nextIdx].id));
         }
         return;
       }
@@ -579,13 +666,14 @@ export default function App() {
         const nextWarned =
           scenes.slice(curIdx + 1).find((s) => s.warnings && s.warnings.length > 0) || warned[0];
         if (nextWarned) {
-          handleSelectScene(nextWarned.id);
+          setSelectedSceneId(nextWarned.id);
+          setCurrentTime(getSceneStartTime(nextWarned.id));
         }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [scenes, selectedSceneId, isPlaying, currentTime, stopPlayback, startPlaybackFrom, handleSelectScene]);
+  }, [scenes, selectedSceneId, isPlaying, currentTime, stopPlayback, startPlaybackFrom, getSceneStartTime]);
 
   // Generate voiceover for a single scene via /api/tts
   const generateSceneVoiceover = useCallback(
@@ -628,6 +716,14 @@ export default function App() {
         voiceBuffersRef.current.set(sceneId, decoded);
 
         const exactDuration = Number(Math.max(1.0, decoded.duration).toFixed(3));
+        const peaks = computeWaveformPeaks(decoded, 24);
+        const takeEntry = {
+          id: `take_${Date.now().toString(36)}`,
+          audioBase64: data.audioBase64,
+          duration: exactDuration,
+          createdAt: new Date().toISOString(),
+          label: voiceName,
+        };
         setScenes((prev) =>
           prev.map((s) =>
             s.id === sceneId
@@ -637,6 +733,8 @@ export default function App() {
                   audioBase64: data.audioBase64,
                   audioStatus: 'ready',
                   audioError: undefined,
+                  waveformPeaks: peaks,
+                  voiceTakes: [takeEntry, ...(s.voiceTakes || [])].slice(0, 3),
                   transcriptChunks: data.transcriptChunks,
                   wordTimings: computeWordTimingsFromAudio(
                     decoded,
@@ -1000,6 +1098,8 @@ export default function App() {
               script: chapters[chIdx],
               visualMix,
               visualStylePreset,
+              tonePreset,
+              beatSheet: approvedBeatSheet.length > 0 ? approvedBeatSheet : undefined,
               customStylePrompt,
               parsedCues: chapterCues.length > 0 ? chapterCues : parsed.visualCues.slice(0, 24),
               excludePhotoUrls: Array.from(usedPhotoUrls),
@@ -1792,6 +1892,14 @@ export default function App() {
           <span className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap">
             FrameScript
           </span>
+          {isOffline && (
+            <span
+              className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-[10px] font-mono text-amber-200 whitespace-nowrap"
+              title="Offline Mode: timeline editing, local asset swapping, and local FFmpeg export remain available"
+            >
+              Offline Mode
+            </span>
+          )}
           <button
             type="button"
             onClick={() => setDebugDrawerOpen(true)}
@@ -1809,6 +1917,17 @@ export default function App() {
             className="p-1.5 rounded-md text-[#8B93A1] hover:text-white hover:bg-white/[0.06] transition-colors"
           >
             <Save className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setRecentProjects(loadRecentProjects());
+              setDashboardOpen(true);
+            }}
+            className="px-2 py-1 rounded-md text-xs font-medium text-[#D1D5DB] hover:text-white bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] transition-colors whitespace-nowrap"
+            title="Open Project Dashboard / Recent Projects"
+          >
+            Projects ({recentProjects.length})
           </button>
           <button
             type="button"
@@ -1876,7 +1995,7 @@ export default function App() {
               preflight={{
                 sceneCount: syncedScenes.length,
                 warningCount: syncedScenes.filter((s) => s.warnings && s.warnings.length > 0).length,
-                missingAudioCount: syncedScenes.filter((s) => !s.audioUrl && !s.audioDuration).length,
+                missingAudioCount: syncedScenes.filter((s) => s.narration.trim().length > 0 && s.audioStatus !== 'ready').length,
                 totalDurationSec: totalDuration,
               }}
             />
@@ -1934,6 +2053,29 @@ export default function App() {
               aspectRatio={aspectRatio}
               visualMix={visualMix}
               visualStylePreset={visualStylePreset}
+              tonePreset={tonePreset}
+              scenes={scenes}
+              approvedBeatSheet={approvedBeatSheet}
+              onChangeTonePreset={setTonePreset}
+              onApproveBeatSheet={setApprovedBeatSheet}
+              onSyncChangedScenes={(diffs) => {
+                if (diffs.length === 0) return;
+                const diffMap = new Map(diffs.map((d) => [d.sceneId, d.newText]));
+                setScenes((prev) =>
+                  prev.map((sc) => {
+                    const updated = diffMap.get(sc.id);
+                    if (!updated) return sc;
+                    return {
+                      ...sc,
+                      narration: updated,
+                      subtitleText: updated,
+                      audioBase64: undefined,
+                      audioStatus: 'idle',
+                    };
+                  }),
+                );
+                addDebugLog('Script Sync', `Updated ${diffs.length} changed scene(s) without regenerating the storyboard.`);
+              }}
               customStylePrompt={customStylePrompt}
               audio={audio}
               narrator={narrator}
@@ -1988,13 +2130,82 @@ export default function App() {
               visualStylePreset={visualStylePreset}
               customStylePrompt={customStylePrompt}
               onUpdateScene={updateScene}
+              onSelectVoiceTake={async (sceneId, takeId) => {
+                const sc = scenes.find((s) => s.id === sceneId);
+                const take = sc?.voiceTakes?.find((t) => t.id === takeId);
+                if (!sc || !take) return;
+                try {
+                  const ctx = audioControllerRef.current?.ensureContext() ?? new AudioContext();
+                  const decoded = await decodeBase64Audio(ctx, take.audioBase64);
+                  voiceBuffersRef.current.set(sceneId, decoded);
+                  const peaks = computeWaveformPeaks(decoded, 24);
+                  setScenes((prev) =>
+                    prev.map((item) =>
+                      item.id === sceneId
+                        ? {
+                            ...item,
+                            audioBase64: take.audioBase64,
+                            duration: take.duration,
+                            waveformPeaks: peaks,
+                            audioStatus: 'ready',
+                            wordTimings: computeWordTimingsFromAudio(decoded, item.subtitleText || item.narration),
+                          }
+                        : item,
+                    ),
+                  );
+                } catch {
+                  addDebugLog('Voice Takes', 'Could not decode selected take.', 'error');
+                }
+              }}
+              onRecordOwnVoice={async (sceneId, blob) => {
+                try {
+                  const ctx = audioControllerRef.current?.ensureContext() ?? new AudioContext();
+                  const arr = await blob.arrayBuffer();
+                  const decoded = await ctx.decodeAudioData(arr.slice(0));
+                  voiceBuffersRef.current.set(sceneId, decoded);
+                  const exactDuration = Number(Math.max(1.0, decoded.duration).toFixed(3));
+                  const peaks = computeWaveformPeaks(decoded, 24);
+                  setScenes((prev) =>
+                    prev.map((item) =>
+                      item.id === sceneId
+                        ? {
+                            ...item,
+                            duration: exactDuration,
+                            waveformPeaks: peaks,
+                            audioStatus: 'ready',
+                            audioError: undefined,
+                            wordTimings: computeWordTimingsFromAudio(decoded, item.subtitleText || item.narration),
+                          }
+                        : item,
+                    ),
+                  );
+                  addDebugLog('Mic Override', `Recorded custom mic voiceover (${exactDuration.toFixed(1)}s).`, 'success');
+                } catch {
+                  addDebugLog('Mic Override', 'Could not decode recorded audio.', 'error');
+                }
+              }}
+              onSplitScene={(sceneId, cursorPos) => {
+                const res = splitSceneManually(scenes, sceneId, makeSceneId, cursorPos);
+                if (res.newSceneId) {
+                  setScenes(res.scenes);
+                  setSelectedSceneId(res.newSceneId);
+                  addDebugLog('Timeline', 'Split scene into two cards.', 'success');
+                }
+              }}
+              onMergeWithNext={(sceneId) => {
+                const merged = mergeSceneWithNext(scenes, sceneId);
+                if (merged !== scenes) {
+                  setScenes(merged);
+                  addDebugLog('Timeline', 'Merged scene with next card.', 'success');
+                }
+              }}
               onRegenerateVoice={(sceneId) => {
                 const target = scenes.find((s) => s.id === sceneId);
                 if (target) {
                   void generateSceneVoiceover(
                     sceneId,
                     target.narration,
-                    audio.voiceName,
+                    target.voiceNameOverride || audio.voiceName,
                     audio.voiceStyle,
                     audio.trimDeadAir !== false,
                   );
@@ -2010,6 +2221,7 @@ export default function App() {
 
           {activeTab === 'audio' && (
             <AudioPanel
+              script={script}
               audio={audio}
               narrator={narrator}
               isGeneratingVoices={isGeneratingVoices}
@@ -2049,6 +2261,43 @@ export default function App() {
               onToggleMusicPreview={() => void handleToggleMusicPreview()}
               onUploadCustomMusic={(file) => void handleUploadCustomMusic(file)}
               onClearCustomMusic={handleClearCustomMusic}
+              onSelectLocalMusicUrl={async (name, url) => {
+                try {
+                  const resp = await fetch(url);
+                  if (!resp.ok) return;
+                  const arr = await resp.arrayBuffer();
+                  const ctx = audioControllerRef.current?.ensureContext() ?? new AudioContext();
+                  const decoded = await ctx.decodeAudioData(arr.slice(0));
+                  customMusicBufferRef.current = decoded;
+                  musicBufferRef.current = decoded;
+                  setAudio((prev) => ({ ...prev, customMusicName: name }));
+                  addDebugLog('Music', `Loaded local track: ${name}`, 'success');
+                } catch {
+                  addDebugLog('Music', `Could not decode local track: ${name}`, 'error');
+                }
+              }}
+              onExportAudioOnly={async () => {
+                if (syncedScenes.length === 0) return null;
+                const { wavBytes, loudness } = await renderMasterMixWithMetrics({
+                  scenes: syncedScenes,
+                  audioSettings: audio,
+                  voiceBuffers: voiceBuffersRef.current,
+                  musicBuffer: customMusicBufferRef.current || musicBufferRef.current,
+                });
+                const blob = new Blob([new Uint8Array(wavBytes)], { type: 'audio/wav' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `${(title || 'framescript-audio').toLowerCase().replace(/[^a-z0-9]+/g, '-')}.wav`;
+                a.click();
+                setTimeout(() => URL.revokeObjectURL(url), 1000);
+                addDebugLog(
+                  'Audio Master',
+                  `Exported master WAV (${loudness.peakDbfs} dBFS peak, ~${loudness.estimatedLufs} LUFS — ${loudness.status}).`,
+                  'success',
+                );
+                return loudness;
+              }}
             />
           )}
 
@@ -2063,6 +2312,28 @@ export default function App() {
               youtubeKit={youtubeKit}
               onChangeYoutubeKit={setYoutubeKit}
               onApplyTitle={setTitle}
+              onSpinOffClip={(clipIds, label) => {
+                const idSet = new Set(clipIds);
+                const picked = scenes.filter((s) => idSet.has(s.id));
+                if (picked.length > 0) {
+                  setFullTimelineSnapshot({ scenes, aspectRatio });
+                  setAspectRatio('9:16');
+                  setScenes(picked);
+                  setSelectedSceneId(picked[0].id);
+                  addDebugLog('Shorts', `Spun off ${label} into 9:16 vertical format.`, 'success');
+                }
+              }}
+              onAppendOutroScene={() => {
+                const outro = loadSavedOutroTemplate(makeSceneId);
+                setScenes((prev) => [...prev, outro]);
+                setSelectedSceneId(outro.id);
+                addDebugLog('Outro', 'Appended reusable 8s Outro / CTA scene to timeline.', 'success');
+              }}
+              onSaveSelectedAsOutro={() => {
+                if (!selectedScene) return;
+                saveOutroTemplate(selectedScene);
+                addDebugLog('Outro', 'Saved current scene as reusable Outro / CTA template.', 'success');
+              }}
               onLog={addDebugLog}
             />
           )}
@@ -2134,15 +2405,97 @@ export default function App() {
             onDuplicateScene={handleDuplicateScene}
             onDeleteScene={handleDeleteScene}
             onMoveScene={handleMoveScene}
+            isRetryingPhotos={isRetryingPhotos}
+            onRetryFlaggedPhotos={async () => {
+              if (isRetryingPhotos) return;
+              const flagged = scenes.filter((s) => s.warnings && s.warnings.length > 0);
+              if (flagged.length === 0) return;
+              setIsRetryingPhotos(true);
+              let fixed = 0;
+              try {
+                for (const sc of flagged) {
+                  const q = (sc.brollQuery || sc.celebrityName || sc.photoCaption || '').trim();
+                  if (!q) continue;
+                  const mode = sc.visualType === 'celebrity' ? 'portrait' : 'broll';
+                  const resp = await fetch(`/api/celebrity-photos?q=${encodeURIComponent(q)}&mode=${mode}`);
+                  if (!resp.ok) continue;
+                  const data = (await resp.json()) as { photos?: SceneItem['photoCandidates'] };
+                  const photos = data.photos ?? [];
+                  if (photos.length > 0) {
+                    fixed++;
+                    setScenes((prev) =>
+                      prev.map((item) =>
+                        item.id === sc.id
+                          ? {
+                              ...item,
+                              selectedPhotoUrl: photos[0].proxyUrl,
+                              photoCandidates: photos,
+                              imageSource: 'wikimedia',
+                              warnings: (item.warnings || []).filter((w) => !w.toLowerCase().includes('photo')),
+                            }
+                          : item,
+                      ),
+                    );
+                  }
+                }
+                addDebugLog('Photos', `Retried ${flagged.length} flagged scene(s); updated ${fixed} photo(s).`, fixed > 0 ? 'success' : 'info');
+              } finally {
+                setIsRetryingPhotos(false);
+              }
+            }}
+            onDropSceneImage={(sceneId, file) => {
+              const reader = new FileReader();
+              reader.onload = () => {
+                const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+                if (!dataUrl) return;
+                setScenes((prev) =>
+                  prev.map((sc) =>
+                    sc.id === sceneId
+                      ? {
+                          ...sc,
+                          selectedPhotoUrl: dataUrl,
+                          imageSource: 'upload',
+                          warnings: (sc.warnings || []).filter((w) => !w.toLowerCase().includes('photo')),
+                        }
+                      : sc,
+                  ),
+                );
+                addDebugLog('Timeline', `Replaced scene photo via drag-and-drop (${file.name}).`, 'success');
+              };
+              reader.readAsDataURL(file);
+            }}
+            onReorderScene={(fromId, toId) => {
+              setScenes((prev) => reorderScenesById(prev, fromId, toId));
+              addDebugLog('Timeline', 'Reordered scene via drag-and-drop.', 'info');
+            }}
+            onBulkUpdateScenes={(ids, patch) => {
+              setScenes((prev) => applyBulkSceneUpdate(prev, ids, patch));
+              addDebugLog('Timeline', `Applied bulk update to ${ids.size} scene(s).`, 'success');
+            }}
+            onSearchReplace={(find, rep) => {
+              const res = searchAndReplaceScenes(scenes, find, rep);
+              if (res.matchCount > 0) {
+                setScenes(res.scenes);
+                addDebugLog('Timeline', `Replaced ${res.matchCount} match(es) across ${res.updatedSceneCount} scene(s).`, 'success');
+              }
+              return res.matchCount;
+            }}
+            onHoverScrubScene={(sceneId, pct) => {
+              const startT = getSceneStartTime(sceneId);
+              const sc = syncedScenes.find((s) => s.id === sceneId);
+              if (sc) {
+                setCurrentTime(startT + Math.max(0.1, sc.duration * pct));
+              }
+            }}
             onSpinOffShort={() => {
               let acc = 0;
               const hookScenes = syncedScenes.filter((s, idx) => {
                 if (idx < 3) {
-                  acc += s.audioDuration || s.duration || 4;
+                  acc += s.duration || 4;
                   return true;
                 }
                 if (acc < 45) {
-                  acc += s.audioDuration || s.duration || 4;
+                  acc += s.duration || 4;
                   return true;
                 }
                 return false;
@@ -2177,6 +2530,84 @@ export default function App() {
         onClearLogs={() => setDebugLogs([])}
         onLog={addDebugLog}
       />
+
+      {dashboardOpen && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-5">
+          <div className="w-full max-w-2xl bg-[#14171D] border border-white/[0.12] rounded-lg p-5 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="font-display text-base font-semibold text-white">Project Dashboard</h2>
+                <p className="text-xs text-[#8B93A1]">Save and switch between multiple video projects locally.</p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = saveProjectToDashboard({ title, script, scenes });
+                    setRecentProjects(next);
+                    addDebugLog('Dashboard', `Saved "${title}" to Project Dashboard.`, 'success');
+                  }}
+                  className="px-3 py-1.5 rounded-md bg-[#E85D2A] hover:bg-[#D45020] text-xs font-semibold text-white"
+                >
+                  Save Current Project
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDashboardOpen(false)}
+                  className="px-2.5 py-1.5 rounded-md bg-white/[0.08] hover:bg-white/[0.14] text-xs text-white"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+
+            {recentProjects.length === 0 ? (
+              <div className="py-10 text-center text-xs text-[#6B7280] border border-dashed border-white/[0.1] rounded-md">
+                No saved projects yet. Click <strong>Save Current Project</strong> to archive this video.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-h-80 overflow-y-auto pr-1">
+                {recentProjects.map((proj) => (
+                  <div
+                    key={proj.id}
+                    className="p-3 rounded-md border border-white/[0.08] bg-[#0E1013] flex flex-col justify-between gap-2"
+                  >
+                    <div>
+                      <div className="text-sm font-semibold text-white truncate">{proj.title}</div>
+                      <div className="text-[11px] text-[#8B93A1] font-mono mt-0.5">
+                        {proj.sceneCount} scenes · {new Date(proj.updatedAt).toLocaleDateString()}
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTitle(proj.title);
+                          setScript(proj.script);
+                          setScenes(proj.scenes);
+                          setSelectedSceneId(proj.scenes[0]?.id ?? null);
+                          setDashboardOpen(false);
+                          addDebugLog('Dashboard', `Loaded "${proj.title}".`, 'success');
+                        }}
+                        className="px-2.5 py-1 rounded bg-white/[0.08] hover:bg-white/[0.16] text-xs font-medium text-white"
+                      >
+                        Open
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRecentProjects(deleteProjectFromDashboard(proj.id))}
+                        className="text-[11px] text-[#9CA3AF] hover:text-red-400"
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

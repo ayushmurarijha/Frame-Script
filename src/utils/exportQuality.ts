@@ -18,7 +18,7 @@ export const EXPORT_RESOLUTIONS: ExportResolutionOption[] = [
   { id: '2160p', label: '2160p 4K', shortSide: 2160 },
 ];
 
-export const EXPORT_FPS_OPTIONS: ExportFps[] = [24, 30, 60];
+export const EXPORT_FPS_OPTIONS: ExportFps[] = [15, 24, 30, 60];
 export const DEFAULT_EXPORT_FPS: ExportFps = 24;
 export const DEFAULT_EXPORT_QUALITY: ExportQuality = 'high';
 
@@ -107,7 +107,7 @@ export function isExportResolution(value: unknown): value is ExportResolution {
 
 export function normalizeExportFps(value: unknown): ExportFps {
   const n = Number(value);
-  return n === 30 || n === 60 ? n : DEFAULT_EXPORT_FPS;
+  return n === 15 || n === 30 || n === 60 ? n : DEFAULT_EXPORT_FPS;
 }
 
 /** Canvas size for an aspect ratio and resolution. A 1:1 canvas follows the chosen resolution too. */

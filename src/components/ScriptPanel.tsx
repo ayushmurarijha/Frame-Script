@@ -23,6 +23,8 @@ import type {
   MusicMood,
   NarratorAvatarSettings,
   VisualMix,
+  SceneItem,
+  StoryboardTonePreset,
   VisualStylePresetId,
 } from '../types/video';
 import { parseJsonResponse } from '../utils/apiClient';
@@ -33,6 +35,18 @@ import {
 } from '../utils/scriptParser';
 import { checkHook } from '../utils/hookCheck';
 import { collectSourceCues } from '../utils/sourceChips';
+import {
+  STORYBOARD_TONE_PRESETS,
+  generateBeatSheet,
+  extractUnverifiedClaims,
+  computeScriptSceneDiff,
+  predictRetentionDropOffs,
+  normalizeHinglish,
+  analyzeCallbacks,
+  analyzeReadingLevelAndJargon,
+  type BeatAct,
+  type SceneDiffItem,
+} from '../utils/scriptIntelligence';
 
 interface ScriptPanelProps {
   title: string;
@@ -40,7 +54,13 @@ interface ScriptPanelProps {
   aspectRatio: AspectRatio;
   visualMix: VisualMix;
   visualStylePreset: VisualStylePresetId;
+  tonePreset: StoryboardTonePreset;
+  scenes?: SceneItem[];
+  approvedBeatSheet?: BeatAct[];
   customStylePrompt: string;
+  onChangeTonePreset: (preset: StoryboardTonePreset) => void;
+  onApproveBeatSheet?: (beats: BeatAct[]) => void;
+  onSyncChangedScenes?: (diffs: SceneDiffItem[]) => void;
   audio: AudioSettings;
   narrator: NarratorAvatarSettings;
   isGenerating: boolean;
@@ -73,7 +93,13 @@ export function ScriptPanel({
   aspectRatio,
   visualMix,
   visualStylePreset,
+  tonePreset,
+  scenes = [],
+  approvedBeatSheet = [],
   customStylePrompt,
+  onChangeTonePreset,
+  onApproveBeatSheet,
+  onSyncChangedScenes,
   audio,
   narrator,
   isGenerating,
@@ -93,6 +119,16 @@ export function ScriptPanel({
   onLog,
 }: ScriptPanelProps) {
   const [writerOpen, setWriterOpen] = useState(false);
+  const [intelOpen, setIntelOpen] = useState(false);
+  const [intelTab, setIntelTab] = useState<'beats' | 'claims' | 'retention' | 'callbacks' | 'jargon'>('beats');
+  const [draftBeats, setDraftBeats] = useState<BeatAct[]>([]);
+  const [hinglishNote, setHinglishNote] = useState<string | null>(null);
+
+  const unverifiedClaims = useMemo(() => extractUnverifiedClaims(script), [script]);
+  const retentionBlocks = useMemo(() => predictRetentionDropOffs(script), [script]);
+  const callbackLoops = useMemo(() => analyzeCallbacks(script), [script]);
+  const readingReport = useMemo(() => analyzeReadingLevelAndJargon(script), [script]);
+  const sceneDiffs = useMemo(() => computeScriptSceneDiff(script, scenes), [script, scenes]);
   const [writerTopic, setWriterTopic] = useState('');
   const [writerTone, setWriterTone] = useState('Documentary');
   const [writerDuration, setWriterDuration] = useState<
@@ -560,6 +596,235 @@ export function ScriptPanel({
           )}
         </div>
 
+        {/* Custom System Prompt Tone Preset */}
+        <div>
+          <label htmlFor="storyboard-tone-preset" className="block text-xs font-medium text-[#9CA3AF] mb-1.5">
+            Storyboard Tone Preset
+          </label>
+          <select
+            id="storyboard-tone-preset"
+            value={tonePreset}
+            onChange={(e) => onChangeTonePreset(e.target.value as StoryboardTonePreset)}
+            className="w-full px-2.5 py-2 text-xs bg-[#0E1013] border border-white/[0.1] rounded-md text-[#F1F3F5] focus:outline-none focus:border-[#E85D2A]"
+          >
+            {STORYBOARD_TONE_PRESETS.map((preset) => (
+              <option key={preset.id} value={preset.id}>
+                {preset.name} — {preset.description}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {/* Script Intelligence Suite (Beat-Sheet, Claims, Retention, Hinglish, Callbacks, Jargon) */}
+        <div className="rounded-md border border-white/[0.08] bg-[#101318] overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setIntelOpen((v) => !v)}
+            className="w-full flex items-center justify-between px-3 py-2 text-xs font-medium text-[#E5E7EB] hover:bg-white/[0.03] transition-colors"
+          >
+            <span>Script Intelligence</span>
+            <span className="text-[10px] font-mono text-[#9CA3AF]">
+              {unverifiedClaims.length} claims · {readingReport.level}
+            </span>
+          </button>
+
+          {intelOpen && (
+            <div className="border-t border-white/[0.08] p-3 space-y-3">
+              {/* Quick 1-click Hinglish Normalizer & Jargon Simplifier */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const res = normalizeHinglish(script);
+                    if (res.replacements.length > 0) {
+                      onChangeScript(res.text);
+                      setHinglishNote(`Standardized ${res.replacements.reduce((a, b) => a + b.count, 0)} Hinglish spelling(s).`);
+                    } else {
+                      setHinglishNote('Hinglish spellings already look clean.');
+                    }
+                  }}
+                  className="px-2 py-1 rounded text-[11px] font-medium bg-white/[0.06] hover:bg-white/[0.12] text-[#E5E7EB] border border-white/[0.08]"
+                >
+                  Normalize Hinglish
+                </button>
+                {readingReport.jargonHits.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onChangeScript(readingReport.simplifiedScript);
+                      setHinglishNote(`Simplified ${readingReport.jargonHits.length} academic term(s).`);
+                    }}
+                    className="px-2 py-1 rounded text-[11px] font-medium bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border border-amber-500/30"
+                  >
+                    Simplify Jargon ({readingReport.jargonHits.length})
+                  </button>
+                )}
+              </div>
+              {hinglishNote && <div className="text-[11px] text-emerald-300">{hinglishNote}</div>}
+
+              {/* Sub-tabs */}
+              <div className="grid grid-cols-5 gap-1 bg-[#0A0C10] p-1 rounded border border-white/[0.06] text-[10px]">
+                {(
+                  [
+                    { id: 'beats', label: 'Beats' },
+                    { id: 'claims', label: `Claims (${unverifiedClaims.length})` },
+                    { id: 'retention', label: 'Retention' },
+                    { id: 'callbacks', label: 'Loops' },
+                    { id: 'jargon', label: 'Reading' },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setIntelTab(tab.id)}
+                    className={`py-1 px-1 rounded font-medium truncate ${
+                      intelTab === tab.id ? 'bg-[#252B36] text-white' : 'text-[#8B93A1] hover:text-white'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              {intelTab === 'beats' && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setDraftBeats(generateBeatSheet(script, title))}
+                      className="px-2.5 py-1 rounded text-[11px] font-medium bg-white/[0.07] hover:bg-white/[0.14] text-white"
+                    >
+                      Generate 5–7 Act Outline
+                    </button>
+                    {draftBeats.length > 0 && onApproveBeatSheet && (
+                      <button
+                        type="button"
+                        onClick={() => onApproveBeatSheet(draftBeats)}
+                        className="px-2.5 py-1 rounded text-[11px] font-medium bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-500/40"
+                      >
+                        {approvedBeatSheet.length > 0 ? 'Update Approved Arc' : 'Approve Arc'}
+                      </button>
+                    )}
+                  </div>
+                  {(draftBeats.length > 0 ? draftBeats : approvedBeatSheet).length === 0 ? (
+                    <div className="text-[11px] text-[#6B7280]">
+                      Generate a beat-sheet outline to review your narrative arc before building scenes.
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                      {(draftBeats.length > 0 ? draftBeats : approvedBeatSheet).map((b, idx) => (
+                        <div key={b.act} className="p-2 rounded bg-[#0E1013] border border-white/[0.06] space-y-1">
+                          <div className="flex items-center justify-between text-[10px] text-[#9CA3AF]">
+                            <span>Act {b.act} · {b.label}</span>
+                            <span>{b.wordCount}w</span>
+                          </div>
+                          <input
+                            type="text"
+                            value={b.title}
+                            onChange={(e) => {
+                              const next = [...(draftBeats.length > 0 ? draftBeats : approvedBeatSheet)];
+                              next[idx] = { ...next[idx], title: e.target.value };
+                              setDraftBeats(next);
+                            }}
+                            className="w-full px-1.5 py-0.5 text-[11px] bg-[#161A21] border border-white/[0.08] rounded text-white"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {intelTab === 'claims' && (
+                <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                  {unverifiedClaims.length === 0 ? (
+                    <div className="text-[11px] text-emerald-300">No unsourced statistics or dates detected.</div>
+                  ) : (
+                    unverifiedClaims.map((c, idx) => (
+                      <div key={`${c.lineNumber}-${idx}`} className="p-2 rounded bg-[#0E1013] border border-amber-500/25 text-[11px]">
+                        <div className="flex items-center justify-between text-amber-300 font-medium">
+                          <span>Line {c.lineNumber}: {c.claim}</span>
+                        </div>
+                        <div className="text-[#9CA3AF] mt-0.5 truncate">{c.snippet}</div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+
+              {intelTab === 'retention' && (
+                <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                  {retentionBlocks.length === 0 ? (
+                    <div className="text-[11px] text-[#6B7280]">Add a script to score 30-second retention blocks.</div>
+                  ) : (
+                    retentionBlocks.map((blk) => (
+                      <div key={blk.blockIndex} className="p-2 rounded bg-[#0E1013] border border-white/[0.06] text-[11px]">
+                        <div className="flex items-center justify-between">
+                          <span className="font-mono text-[#E5E7EB]">{blk.timeRange}</span>
+                          <span
+                            className={
+                              blk.level === 'high'
+                                ? 'text-red-300 font-medium'
+                                : blk.level === 'medium'
+                                  ? 'text-amber-300 font-medium'
+                                  : 'text-emerald-300 font-medium'
+                            }
+                          >
+                            Risk {blk.riskScore}%
+                          </span>
+                        </div>
+                        <div className="text-[#9CA3AF] mt-0.5">{blk.suggestion}</div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+
+              {intelTab === 'callbacks' && (
+                <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                  {callbackLoops.length === 0 ? (
+                    <div className="text-[11px] text-[#6B7280]">No open loops detected in the hook yet.</div>
+                  ) : (
+                    callbackLoops.map((loop, idx) => (
+                      <div key={idx} className="p-2 rounded bg-[#0E1013] border border-white/[0.06] text-[11px]">
+                        <div className={loop.paidOff ? 'text-emerald-300 font-medium' : 'text-amber-300 font-medium'}>
+                          {loop.paidOff ? 'Paid Off' : 'Unresolved Open Loop'}
+                        </div>
+                        <div className="text-[#D1D5DB] mt-0.5">{loop.hookLine}</div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+
+              {intelTab === 'jargon' && (
+                <div className="space-y-1.5 text-[11px]">
+                  <div className="flex items-center justify-between text-[#D1D5DB]">
+                    <span>Reading Level: <strong>{readingReport.level}</strong></span>
+                    <span className="font-mono text-[#9CA3AF]">{readingReport.avgWordsPerSentence} w/sent</span>
+                  </div>
+                  {readingReport.longSentenceCount > 0 && (
+                    <div className="text-amber-300">
+                      {readingReport.longSentenceCount} long sentence(s) (&gt;26 words) — consider splitting for spoken flow.
+                    </div>
+                  )}
+                  {readingReport.jargonHits.length > 0 ? (
+                    <div className="flex flex-wrap gap-1 pt-1">
+                      {readingReport.jargonHits.map((j) => (
+                        <span key={j.word} className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-200 font-mono text-[10px]">
+                          {j.word} → {j.replacement}
+                        </span>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="text-emerald-300">No academic jargon flagged.</div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
         <div>
           <div className="text-xs font-medium text-[#9CA3AF] mb-2">Visual Storytelling Mix</div>
           <div className="flex flex-col gap-1 p-1 bg-[#0E1013] rounded-md border border-white/[0.08]">
@@ -719,7 +984,17 @@ export function ScriptPanel({
         </div>
       )}
 
-      <div className="pt-1">
+      <div className="pt-1 space-y-2">
+        {sceneDiffs.length > 0 && onSyncChangedScenes && !isGenerating && (
+          <button
+            type="button"
+            onClick={() => onSyncChangedScenes(sceneDiffs)}
+            className="w-full py-2 px-3 rounded-md text-xs font-medium text-emerald-200 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 transition-colors"
+            title="Update only the edited scenes without regenerating the whole storyboard"
+          >
+            Sync Changed Scenes ({sceneDiffs.length})
+          </button>
+        )}
         <div className="flex items-stretch gap-2">
           <button
             type="button"

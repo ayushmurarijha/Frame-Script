@@ -125,6 +125,18 @@ export function ExportSettingsMenu(props: ExportSettingsMenuProps) {
           aria-label="Export quality settings"
           className="absolute right-0 top-full mt-2 z-50 w-[300px] rounded-lg border border-white/[0.12] bg-[#0F1319] p-3.5 shadow-2xl space-y-3.5"
         >
+                    <button
+            type="button"
+            onClick={() => {
+              props.onResolutionChange('480p');
+              props.onFpsChange(15);
+              props.onQualityChange('draft');
+            }}
+            className="w-full py-1.5 px-2.5 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-[11px] font-medium text-emerald-200 transition-colors"
+            title="Switch to 480p / 15fps Draft mode for ultra-fast pacing & audio sync checks"
+          >
+            ⚡ Quick Draft Preview (480p · 15fps)
+          </button>
           <SegmentRow
             label="Resolution"
             value={resolution}

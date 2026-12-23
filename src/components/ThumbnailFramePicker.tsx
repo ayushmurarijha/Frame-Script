@@ -4,6 +4,7 @@ import type { SceneItem } from '../types/video';
 import { renderSceneVisualOnly } from '../engine/videoCanvasRenderer';
 import { computeCalloutTriggerTime } from '../engine/speechMotionSync';
 import { pickThumbnailCandidates } from '../utils/thumbnailPicker';
+import { createStoreZipBytes } from '../utils/distributionTools';
 import {
   SAFE_ZONES_FRACTION,
   THUMB_H,
@@ -407,6 +408,41 @@ export function ThumbnailFramePicker({ scenes, imageCache, title, script, sugges
     );
   };
 
+  const exportAbPackZip = () => {
+    if (frames.length === 0) return;
+    const conceptsToPack: Concept[] = ['text', 'number', 'clean'];
+    const files: Array<{ name: string; data: Uint8Array }> = [];
+    const slug = (title || 'thumbnail').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '') || 'thumbnail';
+
+    conceptsToPack.forEach((concept, idx) => {
+      const frameIdx = Math.min(idx, frames.length - 1);
+      const f = frames[frameIdx];
+      const canvas = composeThumbnail(
+        bases[frameIdx],
+        concept,
+        headline,
+        f.statText || pickBigNumber(headline),
+        false,
+      );
+      const enc = encodeJpegUnder((q) => canvas.toDataURL('image/jpeg', q));
+      const b64 = enc.dataUrl.slice(enc.dataUrl.indexOf(',') + 1);
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let b = 0; b < bin.length; b++) bytes[b] = bin.charCodeAt(b);
+      files.push({ name: `${slug}-${String.fromCharCode(65 + idx)}-${concept}.jpg`, data: bytes });
+    });
+
+    const zipBytes = createStoreZipBytes(files);
+    const blob = new Blob([new Uint8Array(zipBytes)], { type: 'application/zip' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${slug}-ab-pack.zip`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setNote('Exported 3-concept A/B Thumbnail Pack (.zip) for YouTube Test & Compare.');
+  };
+
   const sel = Math.min(selected, Math.max(0, frames.length - 1));
   const tone = { text: 'border-emerald-500/40', number: 'border-sky-500/40', clean: 'border-violet-500/40' };
 
@@ -543,6 +579,13 @@ export function ThumbnailFramePicker({ scenes, imageCache, title, script, sugges
 
       {frames.length > 0 && (
         <>
+          <button
+            type="button"
+            onClick={exportAbPackZip}
+            className="w-full py-1.5 px-3 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-xs font-semibold text-emerald-200 transition-colors"
+          >
+            Export 3-Concept A/B Thumbnail Pack (.ZIP)
+          </button>
           <label className="flex items-center gap-2 text-[11px] text-[#9CA3AF]">
             <input type="checkbox" checked={showZones} onChange={(e) => setShowZones(e.target.checked)} />
             YouTube safe zones dikhayein (red = duration badge aur progress bar)

@@ -10,7 +10,8 @@ import {
   Trash2,
   User,
 } from 'lucide-react';
-import type { SceneItem } from '../types/video';
+import type { CameraMotion, SceneItem, SceneTransition, VisualType } from '../types/video';
+import { computeTimelineChapters } from '../utils/timelineEditorOps';
 
 interface TimelineStripProps {
   scenes: SceneItem[];
@@ -25,6 +26,16 @@ interface TimelineStripProps {
   onMoveScene: (sceneId: string, dir: -1 | 1) => void;
   onSpinOffShort?: () => void;
   onRestoreFullVideo?: () => void;
+  onRetryFlaggedPhotos?: () => void;
+  isRetryingPhotos?: boolean;
+  onDropSceneImage?: (sceneId: string, file: File) => void;
+  onReorderScene?: (fromId: string, toId: string) => void;
+  onBulkUpdateScenes?: (
+    ids: Set<string>,
+    patch: { visualType?: VisualType; cameraMotion?: CameraMotion; transition?: SceneTransition },
+  ) => void;
+  onSearchReplace?: (findText: string, replaceText: string) => number;
+  onHoverScrubScene?: (sceneId: string, progress01: number) => void;
 }
 
 function formatTotalRuntime(sec: number): string {
@@ -74,15 +85,40 @@ export function TimelineStrip({
   onMoveScene,
   onSpinOffShort,
   onRestoreFullVideo,
+  onRetryFlaggedPhotos,
+  isRetryingPhotos = false,
+  onDropSceneImage,
+  onReorderScene,
+  onBulkUpdateScenes,
+  onSearchReplace,
+  onHoverScrubScene,
 }: TimelineStripProps) {
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
   const [showWarningsOnly, setShowWarningsOnly] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [draggedSceneId, setDraggedSceneId] = useState<string | null>(null);
+  const [collapsedChapters, setCollapsedChapters] = useState<Set<number>>(new Set());
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [findText, setFindText] = useState('');
+  const [replaceText, setReplaceText] = useState('');
+  const [replaceNote, setReplaceNote] = useState<string | null>(null);
+
+  const chapters = computeTimelineChapters(scenes, 6);
+  const collapsedSceneIds = new Set<string>();
+  chapters.forEach((ch) => {
+    if (collapsedChapters.has(ch.chapterIndex)) {
+      for (let i = ch.startIdx; i <= ch.endIdx; i++) {
+        if (scenes[i]) collapsedSceneIds.add(scenes[i].id);
+      }
+    }
+  });
   const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 
   const warningCount = scenes.filter((s) => s.warnings && s.warnings.length > 0).length;
-  const visibleScenes = showWarningsOnly
+  const visibleScenes = (showWarningsOnly
     ? scenes.filter((s) => s.warnings && s.warnings.length > 0)
-    : scenes;
+    : scenes
+  ).filter((s) => !collapsedSceneIds.has(s.id));
 
   // Automatically keep the active playhead or selected scene visible on long timelines
   useEffect(() => {
@@ -108,6 +144,18 @@ export function TimelineStrip({
         </div>
 
         <div className="flex items-center gap-2">
+          {warningCount > 0 && onRetryFlaggedPhotos && (
+            <button
+              type="button"
+              onClick={onRetryFlaggedPhotos}
+              disabled={isRetryingPhotos}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium text-sky-200 bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/40 disabled:opacity-50 transition-colors whitespace-nowrap"
+              title="Re-fetch photos only for scenes with missing-photo warnings"
+            >
+              {isRetryingPhotos && <Loader2 className="w-3 h-3 animate-spin" />}
+              <span>{isRetryingPhotos ? 'Retrying Photos...' : 'Retry Flagged Photos'}</span>
+            </button>
+          )}
           {warningCount > 0 && (
             <button
               type="button"
@@ -145,6 +193,20 @@ export function TimelineStrip({
               <span>Spin Off Short (9:16)</span>
             </button>
           )}
+          {onSearchReplace && scenes.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setSearchOpen((v) => !v)}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium border transition-colors whitespace-nowrap ${
+                searchOpen
+                  ? 'bg-white/[0.12] text-white border-white/[0.2]'
+                  : 'bg-white/[0.04] text-[#D1D5DB] border-white/[0.08] hover:bg-white/[0.08]'
+              }`}
+              title="Find & Replace across all scenes"
+            >
+              <span>Find &amp; Replace</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onAddScene}
@@ -155,6 +217,128 @@ export function TimelineStrip({
           </button>
         </div>
       </div>
+
+      {/* Search & Replace Across Scenes */}
+      {searchOpen && onSearchReplace && (
+        <div className="px-5 py-2 border-b border-white/[0.06] bg-[#101318] flex flex-wrap items-center gap-2 text-xs">
+          <input
+            type="text"
+            value={findText}
+            onChange={(e) => setFindText(e.target.value)}
+            placeholder="Find text..."
+            className="px-2.5 py-1 rounded bg-[#0E1013] border border-white/[0.1] text-[#E5E7EB] w-40"
+          />
+          <input
+            type="text"
+            value={replaceText}
+            onChange={(e) => setReplaceText(e.target.value)}
+            placeholder="Replace with..."
+            className="px-2.5 py-1 rounded bg-[#0E1013] border border-white/[0.1] text-[#E5E7EB] w-40"
+          />
+          <button
+            type="button"
+            onClick={() => {
+              const count = onSearchReplace(findText, replaceText);
+              setReplaceNote(count > 0 ? `Replaced ${count} match(es).` : 'No matches found.');
+            }}
+            className="px-2.5 py-1 rounded bg-[#E85D2A] hover:bg-[#D45020] text-white font-medium"
+          >
+            Replace All
+          </button>
+          {replaceNote && <span className="text-emerald-300 text-[11px]">{replaceNote}</span>}
+        </div>
+      )}
+
+      {/* Multi-Select Bulk Actions Bar */}
+      {selectedIds.size > 1 && onBulkUpdateScenes && (
+        <div className="px-5 py-2 border-b border-white/[0.06] bg-[#1A1F2A] flex flex-wrap items-center gap-2 text-xs">
+          <span className="font-medium text-amber-300">{selectedIds.size} scenes selected</span>
+          <select
+            defaultValue=""
+            onChange={(e) => {
+              if (!e.target.value) return;
+              onBulkUpdateScenes(selectedIds, { visualType: e.target.value as VisualType });
+              e.target.value = '';
+            }}
+            className="px-2 py-1 rounded bg-[#0E1013] border border-white/[0.1] text-[#E5E7EB]"
+          >
+            <option value="">Set Visual Type...</option>
+            <option value="cinematic">Photo B-Roll</option>
+            <option value="motion-story">Moving Story</option>
+            <option value="stat-card">Stat Card</option>
+            <option value="stickman">Stickman</option>
+          </select>
+          <select
+            defaultValue=""
+            onChange={(e) => {
+              if (!e.target.value) return;
+              onBulkUpdateScenes(selectedIds, { cameraMotion: e.target.value as CameraMotion });
+              e.target.value = '';
+            }}
+            className="px-2 py-1 rounded bg-[#0E1013] border border-white/[0.1] text-[#E5E7EB]"
+          >
+            <option value="">Set Camera...</option>
+            <option value="ken-burns">Ken Burns</option>
+            <option value="zoom-in">Zoom In</option>
+            <option value="zoom-out">Zoom Out</option>
+            <option value="pan-left">Pan Left</option>
+            <option value="pan-right">Pan Right</option>
+          </select>
+          <select
+            defaultValue=""
+            onChange={(e) => {
+              if (!e.target.value) return;
+              onBulkUpdateScenes(selectedIds, { transition: e.target.value as SceneTransition });
+              e.target.value = '';
+            }}
+            className="px-2 py-1 rounded bg-[#0E1013] border border-white/[0.1] text-[#E5E7EB]"
+          >
+            <option value="">Set Transition...</option>
+            <option value="crossfade">Crossfade</option>
+            <option value="zoom-cut">Zoom Cut</option>
+            <option value="whip-pan">Whip Pan</option>
+            <option value="film-dissolve">Film Dissolve</option>
+          </select>
+          <button
+            type="button"
+            onClick={() => setSelectedIds(new Set())}
+            className="ml-auto text-[#9CA3AF] hover:text-white"
+          >
+            Clear Selection
+          </button>
+        </div>
+      )}
+
+      {/* Chapter Dividers Strip (Collapsible) */}
+      {chapters.length > 1 && (
+        <div className="px-5 py-1.5 border-b border-white/[0.05] bg-[#11141A] flex items-center gap-1.5 overflow-x-auto">
+          {chapters.map((ch) => {
+            const isCollapsed = collapsedChapters.has(ch.chapterIndex);
+            return (
+              <button
+                key={ch.chapterIndex}
+                type="button"
+                onClick={() =>
+                  setCollapsedChapters((prev) => {
+                    const next = new Set(prev);
+                    if (next.has(ch.chapterIndex)) next.delete(ch.chapterIndex);
+                    else next.add(ch.chapterIndex);
+                    return next;
+                  })
+                }
+                className={`px-2 py-0.5 rounded-full text-[10px] font-medium border whitespace-nowrap transition-colors ${
+                  isCollapsed
+                    ? 'bg-white/[0.03] text-[#6B7280] border-white/[0.06] line-through'
+                    : 'bg-white/[0.07] text-[#D1D5DB] border-white/[0.12] hover:bg-white/[0.12]'
+                }`}
+                title="Click to collapse/expand chapter scenes"
+              >
+                {ch.label} ({ch.endIdx - ch.startIdx + 1})
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       <div className="flex items-stretch gap-3 px-5 py-3.5 overflow-x-auto">
         {scenes.length === 0 ? (
@@ -211,7 +395,57 @@ export function TimelineStrip({
                     cardRefs.current.delete(scene.id);
                   }
                 }}
-                onClick={() => onSelectScene(scene.id)}
+                draggable={Boolean(onReorderScene)}
+                onDragStart={() => setDraggedSceneId(scene.id)}
+                onDragEnd={() => setDraggedSceneId(null)}
+                onClick={(e) => {
+                  if (e.shiftKey) {
+                    e.preventDefault();
+                    setSelectedIds((prev) => {
+                      const next = new Set(prev);
+                      if (selectedSceneId) next.add(selectedSceneId);
+                      if (next.has(scene.id)) next.delete(scene.id);
+                      else next.add(scene.id);
+                      return next;
+                    });
+                    return;
+                  }
+                  setSelectedIds(new Set());
+                  onSelectScene(scene.id);
+                }}
+                onMouseMove={(e) => {
+                  if (!onHoverScrubScene || isPlaying) return;
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                  onHoverScrubScene(scene.id, pct);
+                }}
+                onDragOver={(e) => {
+                  if (draggedSceneId && draggedSceneId !== scene.id) {
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    return;
+                  }
+                  if (onDropSceneImage && e.dataTransfer.types.includes('Files')) {
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'copy';
+                  }
+                }}
+                onDrop={(e) => {
+                  if (draggedSceneId && draggedSceneId !== scene.id && onReorderScene) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onReorderScene(draggedSceneId, scene.id);
+                    setDraggedSceneId(null);
+                    return;
+                  }
+                  if (!onDropSceneImage) return;
+                  const file = Array.from(e.dataTransfer.files || []).find((f) => f.type.startsWith('image/'));
+                  if (file) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onDropSceneImage(scene.id, file);
+                  }
+                }}
                 role="button"
                 tabIndex={0}
                 onKeyDown={(e) => {
@@ -230,7 +464,7 @@ export function TimelineStrip({
               >
                 {/* Visual pacing heatmap bar (<5s snappy, 5-9s steady, >9s slow) */}
                 {(() => {
-                  const dur = scene.audioDuration || scene.duration || 0;
+                  const dur = scene.duration || 0;
                   const pacingClass =
                     dur <= 5
                       ? 'bg-emerald-400/90'
@@ -412,6 +646,20 @@ export function TimelineStrip({
                   <p className="text-xs text-[#D1D5DB] line-clamp-2 leading-snug">
                     {scene.narration || 'Empty scene narration'}
                   </p>
+                  {scene.waveformPeaks && scene.waveformPeaks.length > 0 && (
+                    <div
+                      className="mt-1 h-4 flex items-end gap-[1.5px] opacity-80"
+                      title="Voiceover waveform preview (spot silent gaps or loud peaks)"
+                    >
+                      {scene.waveformPeaks.map((pk, wi) => (
+                        <div
+                          key={wi}
+                          className={`flex-1 rounded-t-[1px] ${pk > 0.92 ? 'bg-amber-400' : 'bg-[#E85D2A]/80'}`}
+                          style={{ height: `${Math.max(12, Math.round(pk * 100))}%` }}
+                        />
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
             );

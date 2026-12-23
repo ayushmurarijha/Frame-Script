@@ -10,7 +10,7 @@ import type { SceneItem } from '../types/video';
  */
 
 export const SCENES_STORAGE_KEY = 'framescript_studio_scenes_v1';
-export const PROJECT_FILE_VERSION = 1;
+export const PROJECT_FILE_VERSION = 2;
 const MAX_STORED_CHARS = 3_500_000;
 /** Data-URL images above this size are dropped from autosave to protect the quota. */
 const MAX_INLINE_IMAGE_CHARS = 250_000;
@@ -130,13 +130,20 @@ export function parseProjectFile(text: string): ProjectFile {
   if (typeof obj.version !== 'number' || obj.version > PROJECT_FILE_VERSION) {
     throw new Error('This project was saved by a newer version of FrameScript Studio.');
   }
+  // Versioned Project Schema Migration (v1 -> v2): backfill speechRate & warnings defaults
+  const migratedScenes = sanitizeScenes(obj.scenes).map((sc) => ({
+    ...sc,
+    speechRate: typeof sc.speechRate === 'number' ? sc.speechRate : 1.0,
+    warnings: Array.isArray(sc.warnings) ? sc.warnings : undefined,
+  }));
+
   return {
     app: 'framescript-studio',
-    version: obj.version,
+    version: PROJECT_FILE_VERSION,
     savedAt: typeof obj.savedAt === 'string' ? obj.savedAt : '',
     title: typeof obj.title === 'string' ? obj.title : 'Untitled project',
     script: typeof obj.script === 'string' ? obj.script : '',
-    scenes: sanitizeScenes(obj.scenes),
+    scenes: migratedScenes,
   };
 }
 

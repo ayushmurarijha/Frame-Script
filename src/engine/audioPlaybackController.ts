@@ -197,6 +197,7 @@ export class StudioAudioController {
 
       const vSource = ctx.createBufferSource();
       vSource.buffer = buf;
+      if (scene.speechRate && Math.abs(scene.speechRate - 1) > 0.005) vSource.playbackRate.value = Math.max(0.75, Math.min(1.35, scene.speechRate));
 
       const vGain = ctx.createGain();
       vGain.gain.setValueAtTime(effectiveVoiceVol, now);
