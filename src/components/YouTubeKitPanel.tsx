@@ -175,7 +175,13 @@ export function YouTubeKitPanel({
         </div>
       )}
 
-      <ThumbnailFramePicker scenes={scenes} imageCache={imageCache} title={title} />
+      <ThumbnailFramePicker
+        scenes={scenes}
+        imageCache={imageCache}
+        title={title}
+        script={scenes.length > 0 ? scenes.map((sc) => sc.narration).join(' ') : script}
+        suggestedTexts={youtubeKit?.thumbnailTexts}
+      />
 
       {!youtubeKit ? (
         <div className="text-xs text-[#6B7280] leading-relaxed border border-white/[0.06] bg-[#101318] rounded-md p-3.5">
