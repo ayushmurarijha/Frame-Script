@@ -594,3 +594,59 @@ export function drawCinematicCallout(
 
   ctx.restore();
 }
+
+/**
+ * Small "Source: ..." credit chip, lower-left above the subtitle zone. It slides in shortly
+ * after the scene starts so the credit appears while the claim is being spoken.
+ */
+export function drawSourceChip(
+  ctx: CanvasRenderingContext2D,
+  rect: { x: number; y: number; w: number; h: number },
+  source: string | undefined,
+  localTime: number,
+  triggerTimeSec = 0.5,
+) {
+  const label = (source || '').trim();
+  if (!label) return;
+  const { x, y, w, h } = rect;
+  const resScale = getResScale(ctx, w, h);
+  const t = Math.max(0, Math.min(1, (localTime - triggerTimeSec) / 0.3));
+  if (t <= 0.01) return;
+  const ease = 1 - Math.pow(1 - t, 3);
+
+  ctx.save();
+  ctx.globalAlpha = ease;
+  const fontPx = Math.round(15 * resScale);
+  const padX = 12 * resScale;
+  const padY = 7 * resScale;
+  const kicker = 'SOURCE';
+  const kickerPx = Math.round(10 * resScale);
+  ctx.font = `700 ${kickerPx}px system-ui, -apple-system, 'Segoe UI', sans-serif`;
+  const kickerW = ctx.measureText(kicker).width;
+  ctx.font = `600 ${fontPx}px system-ui, -apple-system, 'Segoe UI', sans-serif`;
+  const maxTextW = Math.max(120 * resScale, w * 0.55 - kickerW - padX * 3);
+  let text = label;
+  while (text.length > 4 && ctx.measureText(text).width > maxTextW) text = text.slice(0, -2).trimEnd() + '…';
+  const textW = ctx.measureText(text).width;
+
+  const boxW = padX * 3 + kickerW + textW;
+  const boxH = fontPx + padY * 2;
+  const bx = x + w * 0.04 - (1 - ease) * 16 * resScale;
+  const by = y + h * 0.78 - boxH;
+
+  ctx.fillStyle = 'rgba(8,10,14,0.78)';
+  drawRoundedRectPath(ctx, bx, by, boxW, boxH, 6 * resScale);
+  ctx.fill();
+  ctx.fillStyle = '#F5B63A';
+  ctx.fillRect(bx, by + 5 * resScale, 3 * resScale, boxH - 10 * resScale);
+
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#F5B63A';
+  ctx.font = `700 ${kickerPx}px system-ui, -apple-system, 'Segoe UI', sans-serif`;
+  ctx.fillText(kicker, bx + padX, by + boxH / 2);
+  ctx.fillStyle = '#F3F4F6';
+  ctx.font = `600 ${fontPx}px system-ui, -apple-system, 'Segoe UI', sans-serif`;
+  ctx.fillText(text, bx + padX * 2 + kickerW, by + boxH / 2);
+  ctx.restore();
+}

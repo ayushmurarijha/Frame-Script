@@ -11,6 +11,7 @@ import type {
 } from '../types/video';
 import {
   drawCinematicCallout,
+  drawSourceChip,
   drawCinematicFallbackStage,
   drawCinematicPostProcess,
   drawEditorialNameplate,
@@ -494,6 +495,21 @@ function drawStatCardPanel(
 }
 
 export function renderSceneVisualOnly(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  scene: SceneItem,
+  localTime: number,
+  imageCache: Map<string, HTMLImageElement>,
+  voiceBuffer?: AudioBuffer,
+  syncOffsetMs = 0,
+) {
+  renderSceneVisualBody(ctx, width, height, scene, localTime, imageCache, voiceBuffer, syncOffsetMs);
+  // Credit chip sits on top of every scene type (photo, stat card, motion graphic, stickman).
+  drawSourceChip(ctx, { x: 0, y: 0, w: width, h: height }, scene.source, localTime);
+}
+
+function renderSceneVisualBody(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,

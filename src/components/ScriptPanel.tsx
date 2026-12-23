@@ -26,7 +26,13 @@ import type {
   VisualStylePresetId,
 } from '../types/video';
 import { parseJsonResponse } from '../utils/apiClient';
-import { MAX_RECOMMENDED_VIDEO_MINUTES, estimateScriptMetrics } from '../utils/scriptParser';
+import {
+  MAX_RECOMMENDED_VIDEO_MINUTES,
+  estimateScriptMetrics,
+  parseUniversalScript,
+} from '../utils/scriptParser';
+import { checkHook } from '../utils/hookCheck';
+import { collectSourceCues } from '../utils/sourceChips';
 
 interface ScriptPanelProps {
   title: string;
@@ -101,6 +107,18 @@ export function ScriptPanel({
   const [showCues, setShowCues] = useState(false);
 
   const metrics = useMemo(() => estimateScriptMetrics(script, aspectRatio), [script, aspectRatio]);
+  const hookReport = useMemo(() => {
+    if (!script.trim()) return null;
+    try {
+      return checkHook(parseUniversalScript(script).spokenScript);
+    } catch {
+      return null;
+    }
+  }, [script]);
+  const sourceChipCount = useMemo(
+    () => collectSourceCues(metrics.visualCues, metrics.visualCues.map(() => 0)).length,
+    [metrics.visualCues],
+  );
   const hasKnownPersona = VOICE_PERSONAS.some((p) => p.id === audio.voicePersonaId);
   const estimatedMinutes = metrics.estimatedDurationSec / 60;
 
@@ -400,6 +418,30 @@ export function ScriptPanel({
           <div className="mt-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-[11px] text-emerald-200">
             Quote markup detected: <strong>{metrics.narrationLineCount}</strong> narration lines ·{' '}
             <strong>{metrics.visualCues.length}</strong> visual hints · <strong>{metrics.sfxCount}</strong> sound effects
+          </div>
+        )}
+
+        {hookReport && hookReport.findings.length > 0 && (
+          <div
+            className={`mt-1.5 rounded-md border px-3 py-2 text-[11px] leading-relaxed ${
+              hookReport.score >= 80
+                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                : 'border-amber-500/35 bg-amber-500/10 text-amber-200'
+            }`}
+          >
+            <div className="font-semibold mb-0.5">Hook check (pehle ~30 sec): {hookReport.score}/100</div>
+            <ul className="list-disc pl-4 space-y-0.5">
+              {hookReport.findings.map((f) => (
+                <li key={f.message}>{f.message}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {metrics.isQuoteMarkup && (
+          <div className="mt-1.5 text-[11px] text-[#9CA3AF]">
+            On-screen source chips: <strong className="text-[#E5E7EB]">{sourceChipCount}</strong>
+            {sourceChipCount === 0 && ' (visual hint mein "Source: Naam" likhein to video par credit chip dikhega)'}
           </div>
         )}
 

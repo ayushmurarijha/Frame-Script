@@ -31,6 +31,8 @@ interface AudioPanelProps {
   onUploadCustomAvatar: (file: File) => void;
   onRegenerateAllVoices: () => void;
   onGenerateMissingVoices: () => void;
+  pacingIssueCount?: number;
+  onSplitLongScenes?: () => void;
   onCancelGeneration: () => void;
   onUploadCustomVoiceover: (file: File) => void;
   onToggleMusicPreview: () => void;
@@ -53,6 +55,8 @@ export function AudioPanel({
   onUploadCustomAvatar,
   onRegenerateAllVoices,
   onGenerateMissingVoices,
+  pacingIssueCount = 0,
+  onSplitLongScenes,
   onCancelGeneration,
   onUploadCustomVoiceover,
   onToggleMusicPreview,
@@ -458,6 +462,22 @@ export function AudioPanel({
             className="px-3 py-2.5 rounded-md border border-amber-500/35 bg-amber-500/10 text-xs text-amber-200 leading-relaxed"
           >
             {voiceError}
+          </div>
+        )}
+
+        {!isGeneratingVoices && pacingIssueCount > 0 && onSplitLongScenes && (
+          <div className="px-3 py-2.5 rounded-md border border-amber-500/35 bg-amber-500/10 text-xs text-amber-200 leading-relaxed space-y-2">
+            <div>
+              {pacingIssueCount} scene(s) bahut der tak ek hi visual par ruke rehte hain. Dhruv Rathee style mein
+              har 4-8 second par visual badalta hai.
+            </div>
+            <button
+              type="button"
+              onClick={onSplitLongScenes}
+              className="w-full py-1.5 px-3 rounded-md bg-amber-500/90 hover:bg-amber-400 text-[#1a1203] font-semibold transition-colors"
+            >
+              Split long scenes ({pacingIssueCount})
+            </button>
           </div>
         )}
 

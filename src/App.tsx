@@ -54,6 +54,8 @@ import {
   normalizeExportFps,
 } from './utils/exportQuality';
 import { assignSfxToScenes, chapterForWordIndex } from './utils/quoteMarkup';
+import { collectSourceCues } from './utils/sourceChips';
+import { applyPacingSplits, checkPacing } from './utils/pacingCheck';
 import type {
   AspectRatio,
   AudioSettings,
@@ -1079,6 +1081,20 @@ export default function App() {
 
       if (resolvedTitle) setTitle(resolvedTitle);
 
+      if (parsed.isQuoteMarkup && parsed.visualCues.length > 0) {
+        const sourceCues = collectSourceCues(parsed.visualCues, parsed.visualCueAnchors ?? []);
+        if (sourceCues.length > 0) {
+          const spokenWordCount = parsed.spokenScript.split(/\s+/).filter(Boolean).length;
+          const sourceMap = assignSfxToScenes(allNewScenes, sourceCues, spokenWordCount);
+          allNewScenes.forEach((sc) => {
+            const labels = sourceMap.get(sc.id);
+            if (labels && labels.length > 0) sc.source = labels[0];
+          });
+          setScenes([...allNewScenes]);
+          addDebugLog('Sources', `${sourceCues.length} source chip(s) placed on scenes.`, 'info');
+        }
+      }
+
       if (parsed.isQuoteMarkup && parsed.sfxCues && parsed.sfxCues.length > 0) {
         const spokenWordCount = parsed.spokenScript.split(/\s+/).filter(Boolean).length;
         const sfxMap = assignSfxToScenes(allNewScenes, parsed.sfxCues, spokenWordCount);
@@ -1104,6 +1120,12 @@ export default function App() {
         const silent = scenesMissingVoice(allNewScenes, (id) => voiceBuffersRef.current.has(id));
         const notes: string[] = [];
         if (coverage.warning) notes.push(coverage.warning);
+        const pacing = checkPacing(allNewScenes);
+        if (pacing.length > 0) {
+          notes.push(
+            `${pacing.length} scene(s) run too long on one visual. Use "Split long scenes" in the Audio tab.`,
+          );
+        }
         if (silent.length > 0) {
           notes.push(
             `${silent.length} of ${allNewScenes.length} scenes have no voiceover yet. Use "Generate Missing Voices" before exporting.`,
@@ -1169,6 +1191,36 @@ export default function App() {
     setIsGeneratingVoices(true);
     try {
       await generateBatchVoiceovers(scenes, audio.voiceName, audio.voiceStyle, {
+        onlyMissing: true,
+        trimDeadAir: audio.trimDeadAir !== false,
+        signal: controller.signal,
+      });
+    } finally {
+      setIsGeneratingVoices(false);
+      setVoiceProgressLabel('');
+      setGenerationStep('');
+      generationAbortRef.current = null;
+    }
+  };
+
+  const pacingIssueCount = useMemo(() => checkPacing(scenes).length, [scenes]);
+
+  const handleSplitLongScenes = async () => {
+    if (isGeneratingVoices || scenes.length === 0) return;
+    const result = applyPacingSplits(scenes, makeSceneId);
+    if (result.splitCount === 0) return;
+    stopPlayback();
+    setGenerationError(null);
+    // Parts replace their parent; the old voice no longer matches the shorter narration.
+    const changed = new Set(result.changedIds);
+    changed.forEach((id) => voiceBuffersRef.current.delete(id));
+    setScenes(result.scenes);
+    addDebugLog('Pacing', `Split ${result.splitCount} long scene(s) into ${changed.size} shorter scenes.`, 'success');
+    const controller = new AbortController();
+    generationAbortRef.current = controller;
+    setIsGeneratingVoices(true);
+    try {
+      await generateBatchVoiceovers(result.scenes, audio.voiceName, audio.voiceStyle, {
         onlyMissing: true,
         trimDeadAir: audio.trimDeadAir !== false,
         signal: controller.signal,
@@ -1952,6 +2004,8 @@ export default function App() {
               onUploadCustomAvatar={handleUploadCustomAvatar}
               onRegenerateAllVoices={() => void handleRegenerateAllVoices()}
               onGenerateMissingVoices={() => void handleGenerateMissingVoices()}
+              pacingIssueCount={pacingIssueCount}
+              onSplitLongScenes={() => void handleSplitLongScenes()}
               onCancelGeneration={handleCancelGeneration}
               onUploadCustomVoiceover={(file) => void handleUploadCustomVoiceover(file)}
               onToggleMusicPreview={() => void handleToggleMusicPreview()}
