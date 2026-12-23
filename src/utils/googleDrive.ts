@@ -26,12 +26,35 @@ export interface DriveUploadResult {
   webViewLink: string;
 }
 
+
+interface ElectronDriveBridge {
+  driveConfig?: () => Promise<{ configured: boolean }>;
+  driveSignIn?: () => Promise<{ accessToken: string; email: string | null; displayName: string | null }>;
+  saveMp4Native?: (defaultName: string, bytes: Uint8Array) => Promise<{ canceled: boolean; filePath?: string }>;
+}
+
+function getElectronBridge(): ElectronDriveBridge | null {
+  if (typeof window === 'undefined') return null;
+  const b = (window as unknown as { studioSettings?: ElectronDriveBridge }).studioSettings;
+  return b && typeof b.driveSignIn === 'function' ? b : null;
+}
+
+let electronDriveConfigured = false;
+if (typeof window !== 'undefined') {
+  const bridge = getElectronBridge();
+  bridge?.driveConfig?.().then((res) => {
+    electronDriveConfigured = Boolean(res?.configured);
+    notifyAuthListeners();
+  }).catch(() => {});
+}
+
 function getGoogleClientId(): string {
   const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
   return (env?.VITE_GOOGLE_CLIENT_ID || '').trim();
 }
 
 export function isGoogleDriveConfigured(): boolean {
+  if (getElectronBridge()) return electronDriveConfigured;
   return getGoogleClientId().length > 10;
 }
 
@@ -120,6 +143,17 @@ function loadGoogleIdentityServices(): Promise<GoogleOAuth2Api> {
 }
 
 export async function signInWithGoogleDrive(): Promise<DriveAuthState> {
+  const electronBridge = getElectronBridge();
+  if (electronBridge?.driveSignIn) {
+    const res = await electronBridge.driveSignIn();
+    inMemoryDriveAccessToken = res.accessToken;
+    inMemoryUserEmail = res.email;
+    inMemoryDisplayName = res.displayName;
+    electronDriveConfigured = true;
+    notifyAuthListeners();
+    return getDriveAuthState();
+  }
+
   const clientId = getGoogleClientId();
   if (!clientId) {
     throw new Error(

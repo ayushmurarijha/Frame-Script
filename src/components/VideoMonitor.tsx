@@ -393,7 +393,7 @@ export function VideoMonitor({
                     <div className="text-xs font-medium text-[#E5E7EB]">Google Drive Backup</div>
                     <div className="text-[11px] text-[#8B93A1] truncate">
                       {!driveAuth.configured
-                        ? 'Add VITE_GOOGLE_CLIENT_ID to .env.local to enable Drive uploads'
+                        ? 'Add Google Desktop Client ID in Settings (or .env.local) to enable Drive uploads'
                         : driveAuth.signedIn
                           ? `Connected as ${driveAuth.email || driveAuth.displayName || 'Google account'}`
                           : 'Save finished MP4 directly to your Google Drive'}
