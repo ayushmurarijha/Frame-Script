@@ -175,6 +175,8 @@ export interface SceneItem {
   id: string;
   /** Sound effects (from '''triple quotes''' in the script) played at the start of this scene. */
   sfxCues?: string[];
+  /** Credit shown as a small on-screen chip while this scene plays (from "Source: ..." in a visual hint). */
+  source?: string;
   narration: string;
   subtitleText: string;
   visualType: VisualType;
