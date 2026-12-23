@@ -175,11 +175,13 @@ export interface ProviderEnv {
 
 export function activeProviders(env: ProviderEnv, query = ''): PhotoProvider[] {
   if (env.EXTRA_PHOTO_SOURCES === '0') return [];
-  const list: PhotoProvider[] = ['openverse'];
-  if (SPACE_QUERY.test(query)) list.push('nasa');
+  const list: PhotoProvider[] = [];
   if (env.PEXELS_API_KEY) list.push('pexels');
   if (env.PIXABAY_API_KEY) list.push('pixabay');
   if (env.UNSPLASH_ACCESS_KEY) list.push('unsplash');
+  // Only fall back to Openverse if no stock API keys are configured
+  if (list.length === 0) list.push('openverse');
+  if (SPACE_QUERY.test(query)) list.push('nasa');
   return list;
 }
 

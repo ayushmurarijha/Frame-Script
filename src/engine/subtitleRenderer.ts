@@ -69,6 +69,8 @@ function drawRoundedBox(
   ctx.closePath();
 }
 
+const KEY_NUMBER_RE = /(?:[$₹€£]\s*\d|\d[\d,.]*\s*(?:%|x|b|m|k|cr|crore|lakh|billion|million)\b|\b\d[\d,.]*\b)/i;
+
 export function renderSubtitles(
   ctx: CanvasRenderingContext2D,
   width: number,
@@ -79,6 +81,7 @@ export function renderSubtitles(
   settings: SubtitleSettings,
   isLightBackdrop: boolean,
   wordTimings?: WordTiming[],
+  inEndScreenZone = false,
 ) {
   if (settings.preset === 'off' || !text.trim()) return;
 
@@ -188,10 +191,11 @@ export function renderSubtitles(
   const lineHeight = fontSize * 1.32;
   const totalBlockH = lines.length * lineHeight;
 
-  // Enforce YouTube Shorts / Reels safe zone on 9:16 so platform bottom UI never obscures captions
+  // Enforce YouTube Shorts / Reels safe zone on 9:16 and YouTube end-screen safe zone in final 15s
   let anchorY = isVertical ? height * 0.77 : height * 0.86;
   if (settings.position === 'top') anchorY = isVertical ? height * 0.16 : height * 0.14;
   else if (settings.position === 'middle') anchorY = height * 0.5;
+  else if (inEndScreenZone) anchorY = isVertical ? height * 0.68 : height * 0.72;
 
   const startY = anchorY - totalBlockH / 2 + lineHeight / 2;
 
@@ -225,11 +229,13 @@ export function renderSubtitles(
 
     ln.forEach((word, wIdx) => {
       const wordW = ctx.measureText(word.label).width;
-      const highlight = settings.highlightActiveWord && word.isActive;
+      const isActiveHighlight = settings.highlightActiveWord && word.isActive;
+      const isKeyNumber = KEY_NUMBER_RE.test(word.label);
+      const highlight = isActiveHighlight || isKeyNumber;
 
       if (settings.preset === 'creator-pop') {
         ctx.save();
-        if (highlight) {
+        if (isActiveHighlight) {
           // Subtle pill highlight behind active word or vibrant accent fill
           ctx.translate(x + wordW / 2, y);
           ctx.scale(1.07, 1.07);

@@ -1967,7 +1967,7 @@ export default function App() {
           )}
 
           {activeTab === 'subtitles' && (
-            <SubtitlePanel subtitles={subtitles} onChange={setSubtitles} />
+            <SubtitlePanel subtitles={subtitles} scenes={syncedScenes} onChange={setSubtitles} />
           )}
 
           {activeTab === 'audio' && (
@@ -2096,6 +2096,26 @@ export default function App() {
             onDuplicateScene={handleDuplicateScene}
             onDeleteScene={handleDeleteScene}
             onMoveScene={handleMoveScene}
+            onSpinOffShort={() => {
+              let acc = 0;
+              const hookScenes = syncedScenes.filter((s, idx) => {
+                if (idx < 3) {
+                  acc += s.audioDuration || s.duration || 4;
+                  return true;
+                }
+                if (acc < 45) {
+                  acc += s.audioDuration || s.duration || 4;
+                  return true;
+                }
+                return false;
+              });
+              if (hookScenes.length > 0) {
+                setAspectRatio('9:16');
+                setScenes(hookScenes);
+                setSelectedSceneId(hookScenes[0].id);
+                addDebugLog('Shorts', `Spun off ${hookScenes.length} hook scenes (~${acc.toFixed(0)}s) into 9:16 vertical format.`);
+              }
+            }}
           />
         </main>
       </div>

@@ -1000,15 +1000,26 @@ export function renderTimelineFrame(
     subtitles,
     isLightBackdrop,
     activeScene.wordTimings,
+    totalDur > 25 && totalDur - currentTime <= 15,
   );
 
-  // Subtle top retention progress hairline across full video
+  // Top retention & chapter progress bar across full video
   if (totalDur > 0) {
     const overallPct = Math.max(0, Math.min(1, currentTime / totalDur));
-    const barH = Math.max(3, Math.round(height * 0.005));
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
+    const barH = Math.max(4, Math.round(height * 0.006));
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
     ctx.fillRect(0, 0, width, barH);
     ctx.fillStyle = subtitles.accentColor || '#E85D2A';
     ctx.fillRect(0, 0, Math.round(width * overallPct), barH);
+    // Subtle scene/chapter tick dividers along the progress bar
+    if (scenes.length > 1) {
+      let acc = 0;
+      ctx.fillStyle = 'rgba(10, 12, 16, 0.75)';
+      for (let i = 0; i < scenes.length - 1; i++) {
+        acc += Math.max(0.5, scenes[i].audioDuration || scenes[i].estimatedDuration || 3);
+        const tickX = Math.round((acc / totalDur) * width);
+        ctx.fillRect(tickX, 0, 2, barH);
+      }
+    }
   }
 }

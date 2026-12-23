@@ -1,4 +1,5 @@
 import type {
+  SceneItem,
   SubtitlePosition,
   SubtitlePreset,
   SubtitleSettings,
@@ -7,7 +8,35 @@ import type {
 
 interface SubtitlePanelProps {
   subtitles: SubtitleSettings;
+  scenes?: SceneItem[];
   onChange: (next: SubtitleSettings) => void;
+}
+
+function formatSrtTime(sec: number): string {
+  const safe = Math.max(0, sec);
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = Math.floor(safe % 60);
+  const ms = Math.round((safe - Math.floor(safe)) * 1000);
+  return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
+}
+
+function buildSrtContent(scenes: SceneItem[]): string {
+  const blocks: string[] = [];
+  let cursor = 0;
+  let index = 1;
+  for (const scene of scenes) {
+    const dur = Math.max(0.5, scene.audioDuration || scene.duration || 3);
+    const text = (scene.subtitleText || scene.narration || '').trim();
+    if (text) {
+      blocks.push(`${index}
+${formatSrtTime(cursor)} --> ${formatSrtTime(cursor + dur)}
+${text}`);
+      index++;
+    }
+    cursor += dur;
+  }
+  return blocks.join("\n\n") + "\n";
 }
 
 const PRESETS: Array<{ id: SubtitlePreset; name: string; desc: string }> = [
@@ -27,16 +56,39 @@ const ACCENT_SWATCHES = [
   { color: '#FFFFFF', name: 'Pure White' },
 ];
 
-export function SubtitlePanel({ subtitles, onChange }: SubtitlePanelProps) {
+export function SubtitlePanel({ subtitles, scenes = [], onChange }: SubtitlePanelProps) {
+  const handleDownloadSrt = () => {
+    if (scenes.length === 0) return;
+    const srt = buildSrtContent(scenes);
+    const blob = new Blob([srt], { type: 'application/x-subrip;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'captions.srt';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
   const update = (patch: Partial<SubtitleSettings>) => onChange({ ...subtitles, ...patch });
 
   return (
     <div className="flex flex-col gap-6 p-5">
-      <div>
-        <h2 className="font-display text-base font-semibold text-white">Subtitle Requirements</h2>
-        <p className="text-xs text-[#8B93A1] mt-1">
-          Changes update the video monitor and final export immediately.
-        </p>
+      <div className="flex items-start justify-between gap-2">
+        <div>
+          <h2 className="font-display text-base font-semibold text-white">Subtitle Requirements</h2>
+          <p className="text-xs text-[#8B93A1] mt-1">
+            Changes update the video monitor and final export immediately.
+          </p>
+        </div>
+        {scenes.length > 0 && (
+          <button
+            type="button"
+            onClick={handleDownloadSrt}
+            className="shrink-0 px-2.5 py-1.5 rounded-md text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] text-[#E5E7EB] border border-white/[0.1] transition-colors"
+            title="Download .SRT caption file for YouTube"
+          >
+            Export .SRT
+          </button>
+        )}
       </div>
 
       <div>

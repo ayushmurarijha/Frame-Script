@@ -11,3 +11,4 @@ coverage/
 # Desktop build output
 dist-server/
 release/
+.cache/

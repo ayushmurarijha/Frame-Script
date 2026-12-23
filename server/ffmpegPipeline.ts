@@ -232,6 +232,14 @@ export async function encodeSceneSegment(params: {
   const segmentPath = resolveInsideJob(meta.jobDir, `scene_${String(sceneIndex).padStart(4, '0')}.mp4`);
   const framePattern = resolveInsideJob(sceneDir, 'frame_%05d.jpg');
 
+  // Resumable encoding: skip if this scene segment was already encoded cleanly
+  if (fs.existsSync(segmentPath)) {
+    const existingStat = fs.statSync(segmentPath);
+    if (existingStat.size > 1024) {
+      return { sceneIndex, segmentBytes: existingStat.size };
+    }
+  }
+
   const bin = resolveFfmpegBin();
   // Encoding time grows with scene length, so scale the timeout instead of using a fixed 3 minutes.
   let sceneFrameCount = 0;
@@ -407,6 +415,8 @@ export async function finalizeRenderJob(params: {
       meta.audioPath,
       '-c:v',
       'copy',
+      '-af',
+      'loudnorm=I=-14:TP=-1.5:LRA=11',
       '-c:a',
       'aac',
       '-b:a',

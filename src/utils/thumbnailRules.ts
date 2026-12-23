@@ -131,3 +131,32 @@ export function pickBigNumber(...texts: Array<string | undefined>): string {
   }
   return '';
 }
+
+/** Checks sampled frame luminance (0-255) and contrast std-dev for mobile thumbnail legibility. */
+export function checkThumbnailFrameContrast(avgLuma: number, contrastStdDev: number): ThumbnailNote[] {
+  const notes: ThumbnailNote[] = [];
+  if (avgLuma < 40) {
+    notes.push({
+      severity: 'warn',
+      message: 'Frame kaafi dark hai — mobile feed par subject clearly nahi dikhega. Brighter frame chunein.',
+    });
+  } else if (avgLuma > 220) {
+    notes.push({
+      severity: 'warn',
+      message: 'Frame bahut bright/washed-out hai — white/yellow overlay text padhna mushkil hoga.',
+    });
+  }
+  if (contrastStdDev < 28) {
+    notes.push({
+      severity: 'warn',
+      message: 'Frame ka contrast kam hai (flat lag raha hai). High-contrast ya clear subject wala frame pick karein.',
+    });
+  }
+  if (notes.length === 0) {
+    notes.push({
+      severity: 'good',
+      message: 'Frame ki brightness aur contrast mobile thumbnail ke liye readable hai.',
+    });
+  }
+  return notes;
+}
