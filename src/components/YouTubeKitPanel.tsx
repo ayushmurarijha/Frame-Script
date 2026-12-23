@@ -2,6 +2,8 @@ import { useState } from 'react';
 import { Check, Copy, Image as ImageIcon, Loader2, RefreshCw, Sparkles } from 'lucide-react';
 import type { SceneItem, VisualStylePresetId, YouTubeKitResult } from '../types/video';
 import { parseJsonResponse } from '../utils/apiClient';
+import { ThumbnailFramePicker } from './ThumbnailFramePicker';
+import { buildSourcesBlock, findUnsourcedNumbers, withSourcesBlock } from '../utils/sourceList';
 
 interface YouTubeKitPanelProps {
   title: string;
@@ -9,6 +11,7 @@ interface YouTubeKitPanelProps {
   visualStylePreset: VisualStylePresetId;
   customStylePrompt: string;
   scenes: SceneItem[];
+  imageCache: Map<string, HTMLImageElement>;
   youtubeKit: YouTubeKitResult | null;
   onChangeYoutubeKit: (next: YouTubeKitResult) => void;
   onApplyTitle: (newTitle: string) => void;
@@ -21,6 +24,7 @@ export function YouTubeKitPanel({
   visualStylePreset,
   customStylePrompt,
   scenes,
+  imageCache,
   youtubeKit,
   onChangeYoutubeKit,
   onApplyTitle,
@@ -30,6 +34,8 @@ export function YouTubeKitPanel({
   const [isGeneratingThumb, setIsGeneratingThumb] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const sourcesBlock = buildSourcesBlock(scenes);
+  const unsourced = findUnsourcedNumbers(scenes);
 
   const handleCopy = async (key: string, text: string) => {
     try {
@@ -169,6 +175,8 @@ export function YouTubeKitPanel({
         </div>
       )}
 
+      <ThumbnailFramePicker scenes={scenes} imageCache={imageCache} title={title} />
+
       {!youtubeKit ? (
         <div className="text-xs text-[#6B7280] leading-relaxed border border-white/[0.06] bg-[#101318] rounded-md p-3.5">
           Generate scenes first, then click <strong>Generate Upload Kit</strong> to lock chapter
@@ -231,6 +239,34 @@ export function YouTubeKitPanel({
               onChange={(e) => onChangeYoutubeKit({ ...youtubeKit, description: e.target.value })}
               className="w-full px-3 py-2 text-xs leading-relaxed bg-[#0E1013] border border-white/[0.1] rounded-md text-[#E5E7EB] focus:outline-none focus:border-[#E85D2A] resize-y"
             />
+            {sourcesBlock ? (
+              <button
+                type="button"
+                onClick={() =>
+                  onChangeYoutubeKit({
+                    ...youtubeKit,
+                    description: withSourcesBlock(youtubeKit.description, scenes),
+                  })
+                }
+                className="self-start text-xs text-[#F59E0B] hover:text-[#FBBF24]"
+              >
+                Add / refresh Sources list in description ({sourcesBlock.split('\n').length - 1})
+              </button>
+            ) : (
+              <div className="text-[11px] text-[#9CA3AF]">
+                Koi source chip nahi mila. Script ke visual hint mein "Source: Naam" likhein.
+              </div>
+            )}
+            {unsourced.length > 0 && (
+              <div className="rounded-md border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200 leading-relaxed">
+                {unsourced.length} scene(s) mein number dikhta hai par paas mein koi source nahi:{' '}
+                {unsourced
+                  .slice(0, 6)
+                  .map((c) => `#${c.index + 1} (${c.stat})`)
+                  .join(', ')}
+                {unsourced.length > 6 ? '…' : ''}. Credibility ke liye source jodein.
+              </div>
+            )}
           </div>
 
           {/* SEO Tags */}

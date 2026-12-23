@@ -2021,6 +2021,7 @@ export default function App() {
               visualStylePreset={visualStylePreset}
               customStylePrompt={customStylePrompt}
               scenes={scenes}
+              imageCache={imageCacheRef.current}
               youtubeKit={youtubeKit}
               onChangeYoutubeKit={setYoutubeKit}
               onApplyTitle={setTitle}
