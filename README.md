@@ -59,12 +59,16 @@ Set in `.env.local` (see `.env.example`):
 | `API_RATE_LIMIT_PER_MIN` | 90 | AI requests per minute per client |
 | `MAX_CONCURRENT_AI` | 16 | AI requests running at once |
 | `MAX_CONCURRENT_ENCODES` | 3 | MP4 encodes running at once |
+| `PEXELS_API_KEY` | none | Optional. Adds Pexels photos to B-roll search (free key from pexels.com/api) |
+| `PIXABAY_API_KEY` | none | Optional. Adds Pixabay photos (free key from pixabay.com/api/docs) |
+| `UNSPLASH_ACCESS_KEY` | none | Optional. Adds Unsplash photos (free key from unsplash.com/developers) |
+| `EXTRA_PHOTO_SOURCES` | on | Set to `0` to search Wikimedia only |
 | `TRUST_PROXY` | 1 | Reverse proxies in front of the server (use 0 with none) |
 
 ## What the studio does
 
 - **Script to storyboard**: screenplay-aware parser, AI script writer, chapter-based planning for long scripts.
-- **Visuals**: verified Wikimedia photos, stat cards, motion scenes, AI art, animated stickmen. No photo is reused across scenes.
+- **Visuals**: verified photos from Wikimedia plus Openverse, NASA and (with free keys) Pexels, Pixabay and Unsplash, ranked together, stat cards, motion scenes, AI art, animated stickmen. No photo is reused across scenes.
 - **Voice and audio**: Gemini voices, dead-air trimming, synthesized music with auto-ducking, transition sound effects.
 - **Subtitles**: word-by-word highlight, safe zones for Shorts and Reels, `.srt` export.
 - **Export**: server-side FFmpeg render in 1080p or 720p, 16:9, 9:16 or 1:1; browser export fallback.

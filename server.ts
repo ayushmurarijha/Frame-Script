@@ -30,6 +30,8 @@ import {
   securityHeaders,
 } from './server/security.ts';
 import { createDistinctPicker } from './server/photoPicker.ts';
+import { parsePhotoYear, scorePhotoQuality } from './server/photoQuality.ts';
+import { EXTERNAL_IMAGE_HOSTS, fetchExternalPhotos } from './server/photoSources.ts';
 import { parseUniversalScript, sanitizeSpokenLine } from './src/utils/scriptParser.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -575,6 +577,8 @@ interface CommonsImageInfoPage {
       Categories?: { value?: string };
       ImageDescription?: { value?: string };
       LicenseShortName?: { value?: string };
+      DateTimeOriginal?: { value?: string };
+      DateTime?: { value?: string };
     };
   }>;
 }
@@ -608,16 +612,21 @@ async function inspectCommonsFilesByName(
   return map;
 }
 
-async function fetchWikimediaPhotos(
+type ScoredPhoto = PhotoCandidate & { score: number };
+
+const scoredPhotoCache = new Map<string, { expires: number; photos: ScoredPhoto[] }>();
+
+/** Wikipedia + Wikimedia Commons search. Returns scored candidates, best first. */
+async function fetchWikimediaScored(
   query: string,
-  limit = 6,
-  mode: 'portrait' | 'broll' = 'portrait',
-): Promise<PhotoCandidate[]> {
+  limit: number,
+  mode: 'portrait' | 'broll',
+): Promise<ScoredPhoto[]> {
   const cleanQuery = query.trim();
   if (!cleanQuery) return [];
 
-  const cacheKey = `v4::${mode}::${cleanQuery.toLowerCase()}::${limit}`;
-  const cached = photoCache.get(cacheKey);
+  const cacheKey = `v5::${mode}::${cleanQuery.toLowerCase()}::${limit}`;
+  const cached = scoredPhotoCache.get(cacheKey);
   if (cached && cached.expires > Date.now()) {
     return cached.photos;
   }
@@ -758,7 +767,20 @@ async function fetchWikimediaPhotos(
           ? 22
           : -10;
 
-    const score = baseScore + relevanceScore + resScore + shapeScore + qualityBonus;
+    const photoQualityBonus =
+      mode === 'broll'
+        ? scorePhotoQuality({
+            nativeW,
+            nativeH,
+            metadata: `${rawTitle} ${categories} ${description}`.toLowerCase().replace(/_/g, ' '),
+            query: cleanQuery.toLowerCase(),
+            year: parsePhotoYear(
+              stripHtmlTags(em.DateTimeOriginal?.value) || stripHtmlTags(em.DateTime?.value),
+            ),
+          })
+        : 0;
+
+    const score = baseScore + relevanceScore + resScore + shapeScore + qualityBonus + photoQualityBonus;
 
     results.push({
       url: imageUrl,
@@ -928,12 +950,94 @@ async function fetchWikimediaPhotos(
     }
   }
 
-  const trimmed = results
-    .sort((a, b) => b.score - a.score)
-    .slice(0, limit)
-    .map(({ score: _score, ...photo }) => photo);
-  photoCache.set(cacheKey, { expires: Date.now() + 1000 * 60 * 30, photos: trimmed });
+  const trimmed = results.sort((a, b) => b.score - a.score).slice(0, limit);
+  scoredPhotoCache.set(cacheKey, { expires: Date.now() + 1000 * 60 * 30, photos: trimmed });
   return trimmed;
+}
+
+const STOCK_PROVIDERS = new Set(['pexels', 'pixabay', 'unsplash']);
+
+/**
+ * Candidates from Openverse, NASA and the free stock APIs, scored on the same scale as
+ * Wikimedia results so the best match wins whatever site it came from.
+ */
+async function fetchExternalScored(query: string): Promise<ScoredPhoto[]> {
+  const cleanQuery = query.trim();
+  const raw = await fetchExternalPhotos(cleanQuery, process.env);
+  const out: ScoredPhoto[] = [];
+  const seen = new Set<string>();
+  for (const p of raw) {
+    if (seen.has(p.url) || !isAllowedHttpsUrl(p.url, EXTERNAL_IMAGE_HOSTS)) continue;
+    if (isLikelyBadImageTitle(p.title) && p.title.length > 0) continue;
+    if (p.width < 960 || p.height < 540) continue;
+    const ratio = p.width / Math.max(1, p.height);
+    if (ratio < 1.2 || ratio > 2.3) continue;
+
+    const rel = computeBrollRelevanceScore({
+      title: p.title,
+      categories: '',
+      description: p.description,
+      query: cleanQuery,
+    });
+    const minRequired = rel.coreCount >= 3 ? 2 : rel.coreCount >= 1 ? 1 : 0;
+    if (rel.matchedCoreCount < minRequired || rel.score < 24) continue;
+
+    seen.add(p.url);
+    const resScore =
+      p.width >= 1800 && p.height >= 1000 ? 42 : p.width >= 1200 && p.height >= 750 ? 30 : 16;
+    const quality = scorePhotoQuality({
+      nativeW: p.width,
+      nativeH: p.height,
+      metadata: `${p.title} ${p.description}`.toLowerCase(),
+      query: cleanQuery.toLowerCase(),
+      year: p.year ?? null,
+    });
+    // Stock sites rarely carry archival or watermarked pictures, so a clean match is worth a little more.
+    const stockBonus = STOCK_PROVIDERS.has(p.provider) ? 16 : 0;
+    out.push({
+      url: p.url,
+      proxyUrl: makeProxyUrl(p.url),
+      thumbProxyUrl: makeProxyUrl(p.url),
+      title: p.title || cleanQuery,
+      credit: p.credit.slice(0, 64),
+      width: p.width,
+      height: p.height,
+      score: 92 + rel.score + resScore + 24 + quality + stockBonus,
+    });
+  }
+  return out;
+}
+
+/**
+ * Best photos for a query. Portraits of named people come from Wikimedia only. B-roll searches
+ * Wikimedia and the extra sources together, so a polished modern photo can beat an archival one.
+ */
+async function fetchWikimediaPhotos(
+  query: string,
+  limit = 6,
+  mode: 'portrait' | 'broll' = 'portrait',
+): Promise<PhotoCandidate[]> {
+  const cleanQuery = query.trim();
+  if (!cleanQuery) return [];
+  const strip = ({ score: _score, ...photo }: ScoredPhoto): PhotoCandidate => photo;
+
+  const wikiPromise = fetchWikimediaScored(cleanQuery, Math.max(limit, 10), mode);
+  if (mode !== 'broll') return (await wikiPromise).slice(0, limit).map(strip);
+
+  const cacheKey = `v5m::${cleanQuery.toLowerCase()}::${limit}`;
+  const cached = photoCache.get(cacheKey);
+  if (cached && cached.expires > Date.now()) return cached.photos;
+
+  const [wiki, extra] = await Promise.all([
+    wikiPromise,
+    fetchExternalScored(cleanQuery).catch((err) => {
+      console.warn('External photo sources error:', err);
+      return [] as ScoredPhoto[];
+    }),
+  ]);
+  const merged = [...wiki, ...extra].sort((a, b) => b.score - a.score).slice(0, limit).map(strip);
+  photoCache.set(cacheKey, { expires: Date.now() + 1000 * 60 * 30, photos: merged });
+  return merged;
 }
 
 function parseRetryDelaySeconds(raw: string): number | undefined {
@@ -3267,7 +3371,7 @@ Rules:
     try {
       const targetUrl = String(req.query.url ?? '');
       const image = await fetchAllowlistedImage(targetUrl, {
-        allowedHosts: WIKIMEDIA_HOSTS,
+        allowedHosts: [...WIKIMEDIA_HOSTS, ...EXTERNAL_IMAGE_HOSTS],
         headers: {
           'User-Agent': WIKI_USER_AGENT,
           Accept: 'image/webp,image/jpeg,image/png,*/*;q=0.8',

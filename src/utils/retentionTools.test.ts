@@ -77,3 +77,43 @@ test('pacing guard detects and splits long scenes', () => {
   assert.equal(res.scenes.map((s) => s.narration).join(' '), long);
   assert.equal(checkPacing(res.scenes).length, 0);
 });
+
+import { buildSourcesBlock, findUnsourcedNumbers, withSourcesBlock } from './sourceList.ts';
+
+test('sources block dedupes and refreshes instead of duplicating', () => {
+  const sc = [scene({ source: 'BCCI' }), scene({ source: 'Brand Finance' }), scene({ source: 'bcci' }), scene({})];
+  assert.equal(buildSourcesBlock(sc), 'Sources:\n- BCCI\n- Brand Finance');
+  const once = withSourcesBlock('Desc line\n\n0:00 Intro', sc);
+  const twice = withSourcesBlock(once, sc);
+  assert.equal(once, twice);
+  assert.equal(withSourcesBlock('Only desc', [scene({})]), 'Only desc');
+});
+
+test('numbers without a nearby source are reported', () => {
+  const sc = [
+    scene({ id: '1', calloutStat: '20.6 BILLION' }),
+    scene({ id: '2', source: 'Houlihan Lokey' }),
+    scene({ id: '3', calloutStat: '-8%' }),
+    scene({ id: '4' }),
+    scene({ id: '5' }),
+    scene({ id: '6', visualType: 'stat-card' }),
+  ];
+  assert.deepEqual(findUnsourcedNumbers(sc).map((c) => c.sceneId), ['1', '6']);
+});
+
+import { pickThumbnailCandidates } from './thumbnailPicker.ts';
+
+test('thumbnail picker prefers loaded photos with short stats, skips stickman and duplicates', () => {
+  const sc = [
+    scene({ id: 'a', visualType: 'stickman', narration: 'intro' }),
+    scene({ id: 'b', visualType: 'celebrity', selectedPhotoUrl: 'p1', calloutStat: '$30 BILLION', narration: 'ye ek gamble tha', duration: 5 }),
+    scene({ id: 'c', visualType: 'cinematic', selectedPhotoUrl: 'p1', narration: 'same photo again' }),
+    scene({ id: 'd', visualType: 'cinematic', selectedPhotoUrl: '', narration: 'no photo yet' }),
+    scene({ id: 'e', visualType: 'cinematic', selectedPhotoUrl: 'p2', narration: 'stadium' }),
+  ];
+  const picks = pickThumbnailCandidates(sc, (s) => !!s.selectedPhotoUrl, () => 1.2, 4);
+  assert.equal(picks[0].sceneId, 'b');
+  assert.ok(Math.abs(picks[0].timeSec - 2.2) < 1e-9);
+  assert.equal(picks.filter((p) => p.sceneId === 'c').length, 0);
+  assert.ok(picks.findIndex((p) => p.sceneId === 'e') < picks.findIndex((p) => p.sceneId === 'a'));
+});
