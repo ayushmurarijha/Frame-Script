@@ -1003,6 +1003,25 @@ export function renderTimelineFrame(
     totalDur > 25 && totalDur - currentTime <= 15,
   );
 
+  // Optional subtle channel watermark / @handle (fades out in final 15s end-screen zone)
+  const wmHandle = (subtitles.watermarkHandle || '').trim();
+  const inEndScreen = totalDur > 25 && totalDur - currentTime <= 15;
+  if (wmHandle && !inEndScreen) {
+    ctx.save();
+    const wmScale = Math.min(width, height) / 720;
+    const wmFontSize = Math.max(12, Math.round(15 * wmScale));
+    ctx.font = `600 ${wmFontSize}px Inter, system-ui, sans-serif`;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = isLightBackdrop ? 'rgba(15, 23, 42, 0.34)' : 'rgba(255, 255, 255, 0.36)';
+    ctx.shadowColor = isLightBackdrop ? 'rgba(255, 255, 255, 0.35)' : 'rgba(0, 0, 0, 0.45)';
+    ctx.shadowBlur = 4 * wmScale;
+    const padX = Math.round(20 * wmScale);
+    const padY = Math.round(16 * wmScale);
+    ctx.fillText(wmHandle, width - padX, padY);
+    ctx.restore();
+  }
+
   // Top retention & chapter progress bar across full video
   if (totalDur > 0) {
     const overallPct = Math.max(0, Math.min(1, currentTime / totalDur));
