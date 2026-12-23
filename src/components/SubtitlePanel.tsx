@@ -269,6 +269,24 @@ export function SubtitlePanel({ subtitles, scenes = [], onChange }: SubtitlePane
           </div>
         </>
       )}
+
+      <div className="border-t border-white/[0.08] pt-4">
+        <label htmlFor="watermark-handle" className="block text-xs font-medium text-[#9CA3AF] mb-1.5">
+          Channel Watermark / Handle (optional)
+        </label>
+        <input
+          id="watermark-handle"
+          type="text"
+          value={subtitles.watermarkHandle ?? ''}
+          onChange={(e) => update({ watermarkHandle: e.target.value })}
+          placeholder="@yourchannel"
+          maxLength={36}
+          className="w-full px-3 py-2 text-xs bg-[#0E1013] border border-white/[0.1] rounded-md text-[#E5E7EB] placeholder:text-[#6B7280] focus:outline-none focus:border-[#E85D2A]"
+        />
+        <p className="text-[11px] text-[#6B7280] mt-1">
+          Renders subtly in the top-right corner and fades out during the final 15s end-screen zone.
+        </p>
+      </div>
     </div>
   );
 }

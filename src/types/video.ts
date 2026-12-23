@@ -212,6 +212,7 @@ export interface SubtitleSettings {
   accentColor: string;
   uppercase: boolean;
   syncOffsetMs: number; // fine-tune audio/subtitle offset in ms (-400..+400)
+  watermarkHandle?: string; // optional subtle corner @handle overlay
 }
 
 export interface AudioSettings {

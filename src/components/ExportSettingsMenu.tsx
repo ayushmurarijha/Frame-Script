@@ -19,6 +19,12 @@ interface ExportSettingsMenuProps {
   onResolutionChange: (value: ExportResolution) => void;
   onFpsChange: (value: ExportFps) => void;
   onQualityChange: (value: ExportQuality) => void;
+  preflight?: {
+    sceneCount: number;
+    warningCount: number;
+    missingAudioCount: number;
+    totalDurationSec: number;
+  };
 }
 
 const EFFORT_TEXT: Record<ExportEffort, { label: string; className: string }> = {
@@ -103,6 +109,12 @@ export function ExportSettingsMenu(props: ExportSettingsMenuProps) {
         title="MP4 export quality settings"
         className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-md border border-white/[0.1] bg-[#181C24] hover:border-white/[0.25] disabled:opacity-45 text-[11px] font-mono text-[#D1D5DB] hover:text-white transition-colors"
       >
+        {props.preflight && (props.preflight.warningCount > 0 || props.preflight.missingAudioCount > 0) && (
+          <span
+            className="w-2 h-2 rounded-full bg-amber-400 shrink-0"
+            title="Pre-export warnings detected"
+          />
+        )}
         {resolution.toUpperCase()} · {fps}fps · {EXPORT_QUALITY_PROFILES[quality].label}
         <ChevronDown className="w-3 h-3" aria-hidden="true" />
       </button>
@@ -141,6 +153,28 @@ export function ExportSettingsMenu(props: ExportSettingsMenuProps) {
             </div>
             <div className={effort.className}>{effort.label}</div>
           </div>
+          {props.preflight && (
+            <div className="border-t border-white/[0.08] pt-2.5 space-y-1 text-[11px]">
+              <div className="text-[#9CA3AF] font-medium">Pre-Export Dry-Run</div>
+              <div className="flex items-center justify-between text-[#D1D5DB] font-mono">
+                <span>{props.preflight.sceneCount} scenes</span>
+                <span>
+                  {Math.floor(props.preflight.totalDurationSec / 60)}m{' '}
+                  {Math.round(props.preflight.totalDurationSec % 60)}s
+                </span>
+              </div>
+              <div className={props.preflight.warningCount > 0 ? 'text-amber-300' : 'text-emerald-400'}>
+                {props.preflight.warningCount > 0
+                  ? `${props.preflight.warningCount} scene warning(s) to review`
+                  : '0 scene warnings'}
+              </div>
+              <div className={props.preflight.missingAudioCount > 0 ? 'text-amber-300' : 'text-emerald-400'}>
+                {props.preflight.missingAudioCount > 0
+                  ? `${props.preflight.missingAudioCount} scene(s) missing voiceover`
+                  : 'All scenes have voiceover'}
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

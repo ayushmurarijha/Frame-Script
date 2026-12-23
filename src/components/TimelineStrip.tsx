@@ -24,6 +24,7 @@ interface TimelineStripProps {
   onDeleteScene: (sceneId: string) => void;
   onMoveScene: (sceneId: string, dir: -1 | 1) => void;
   onSpinOffShort?: () => void;
+  onRestoreFullVideo?: () => void;
 }
 
 function formatTotalRuntime(sec: number): string {
@@ -72,6 +73,7 @@ export function TimelineStrip({
   onDeleteScene,
   onMoveScene,
   onSpinOffShort,
+  onRestoreFullVideo,
 }: TimelineStripProps) {
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
   const [showWarningsOnly, setShowWarningsOnly] = useState(false);
@@ -121,6 +123,16 @@ export function TimelineStrip({
                 !
               </span>
               <span>{showWarningsOnly ? `Showing Warnings (${warningCount})` : `Warnings (${warningCount})`}</span>
+            </button>
+          )}
+          {onRestoreFullVideo && (
+            <button
+              type="button"
+              onClick={onRestoreFullVideo}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium text-emerald-300 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 transition-colors whitespace-nowrap"
+              title="Restore full timeline from before Spin Off Short"
+            >
+              <span>Restore Full Video</span>
             </button>
           )}
           {onSpinOffShort && scenes.length > 3 && (
@@ -216,6 +228,24 @@ export function TimelineStrip({
                       : 'border-white/[0.08] bg-[#171A20] hover:border-white/[0.2]'
                 }`}
               >
+                {/* Visual pacing heatmap bar (<5s snappy, 5-9s steady, >9s slow) */}
+                {(() => {
+                  const dur = scene.audioDuration || scene.duration || 0;
+                  const pacingClass =
+                    dur <= 5
+                      ? 'bg-emerald-400/90'
+                      : dur <= 9
+                        ? 'bg-sky-400/90'
+                        : 'bg-amber-400/95';
+                  const pacingLabel =
+                    dur <= 5 ? 'Snappy pace' : dur <= 9 ? 'Steady pace' : 'Slow scene (>9s)';
+                  return (
+                    <div
+                      className={`h-[3px] w-full shrink-0 ${pacingClass}`}
+                      title={`${pacingLabel} (${dur.toFixed(1)}s)`}
+                    />
+                  );
+                })()}
                 {/* Thumbnail preview */}
                 <div className="relative h-20 lg:h-24 w-full bg-[#0E1013] border-b border-white/[0.06] overflow-hidden flex">
                   {scene.warnings && scene.warnings.length > 0 && (
