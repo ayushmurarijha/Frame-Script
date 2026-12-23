@@ -33,6 +33,7 @@ import { createDistinctPicker } from './server/photoPicker.ts';
 import { parsePhotoYear, scorePhotoQuality } from './server/photoQuality.ts';
 import { EXTERNAL_IMAGE_HOSTS, fetchExternalPhotos } from './server/photoSources.ts';
 import { parseUniversalScript, sanitizeSpokenLine } from './src/utils/scriptParser.ts';
+import { splitSentences } from './src/utils/sentences.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2373,7 +2374,7 @@ function splitScriptIntoChapters(script: string, maxWordsPerChapter = 280): stri
     if (countWords(para) <= maxWordsPerChapter) {
       units.push(para);
     } else {
-      const sentences = para.match(/[^.!?।]+[.!?।]+["'”’)]*|[^.!?।]+$/g) ?? [para];
+      const sentences = splitSentences(para);
       for (const s of sentences) {
         const trimmed = s.trim();
         if (trimmed) units.push(trimmed);

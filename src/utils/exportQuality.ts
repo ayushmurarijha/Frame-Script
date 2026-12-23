@@ -10,6 +10,8 @@ export interface ExportResolutionOption {
 }
 
 export const EXPORT_RESOLUTIONS: ExportResolutionOption[] = [
+  { id: '360p', label: '360p Low', shortSide: 360 },
+  { id: '480p', label: '480p SD', shortSide: 480 },
   { id: '720p', label: '720p HD', shortSide: 720 },
   { id: '1080p', label: '1080p Full HD', shortSide: 1080 },
   { id: '1440p', label: '1440p 2K', shortSide: 1440 },
@@ -38,6 +40,28 @@ export interface ExportQualityProfile {
 }
 
 export const EXPORT_QUALITY_PROFILES: Record<ExportQuality, ExportQualityProfile> = {
+  draft: {
+    id: 'draft',
+    label: 'Draft',
+    description: 'Tiny file, quick preview or WhatsApp share',
+    crf: 30,
+    preset: 'veryfast',
+    jpegQuality: 0.7,
+    audioKbps: 96,
+    browserBitrateScale: 0.35,
+    encodeCost: 0.6,
+  },
+  low: {
+    id: 'low',
+    label: 'Low',
+    description: 'Small file, slightly softer picture',
+    crf: 25,
+    preset: 'veryfast',
+    jpegQuality: 0.82,
+    audioKbps: 128,
+    browserBitrateScale: 0.6,
+    encodeCost: 0.8,
+  },
   standard: {
     id: 'standard',
     label: 'Standard',

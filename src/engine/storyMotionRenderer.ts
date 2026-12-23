@@ -196,7 +196,7 @@ function deriveBeatsFromNarration(narration: string): string[] {
   const clean = (narration || '').replace(/\s+/g, ' ').trim();
   if (!clean) return ['The Spark', 'The Turning Point', 'The Breakthrough'];
   const clauses = clean
-    .split(/[.!?;।,]+/)
+    .split(/[!?;।]+|(?<!\d)[.,]+|[.,]+(?!\d)/)
     .map((s) => s.trim())
     .filter((s) => s.length >= 4);
 
