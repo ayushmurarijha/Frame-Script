@@ -9,4 +9,6 @@ contextBridge.exposeInMainWorld('studioSettings', {
   driveConfig: () => ipcRenderer.invoke('drive:config'),
   driveSignIn: () => ipcRenderer.invoke('drive:signIn'),
   saveMp4Native: (defaultName, bytes) => ipcRenderer.invoke('dialog:saveMp4', { defaultName, bytes }),
+  setRenderProgress: (progress01, label) => ipcRenderer.send('render:progress', { progress01, label }),
+  startDragMp4: (filePath) => ipcRenderer.send('render:dragMp4', { filePath }),
 });

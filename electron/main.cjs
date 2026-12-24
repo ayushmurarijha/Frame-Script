@@ -490,3 +490,35 @@ ipcMain.handle('dialog:saveMp4', async (_ev, { defaultName, bytes }) => {
   shell.showItemInFolder(filePath);
   return { canceled: false, filePath };
 });
+
+
+// ---------- v29 Desktop Integration (Dock Progress, Drag-Out MP4 & Strict IPC Guard) ----------
+function isSafeFilename(name) {
+  return typeof name === 'string' && name.length > 0 && name.length <= 180 && !/[\\/\0]/.test(name) && !name.includes('..');
+}
+
+ipcMain.on('render:progress', (_ev, payload) => {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const p = Number(payload?.progress01);
+  if (!Number.isFinite(p) || p < 0 || p >= 1) {
+    mainWindow.setProgressBar(-1);
+    if (process.platform === 'darwin' && app.dock) app.dock.setBadge('');
+  } else {
+    mainWindow.setProgressBar(Math.max(0, Math.min(1, p)));
+    if (process.platform === 'darwin' && app.dock) {
+      app.dock.setBadge(`${Math.round(p * 100)}%`);
+    }
+  }
+});
+
+ipcMain.on('render:dragMp4', (ev, payload) => {
+  const filePath = typeof payload?.filePath === 'string' ? payload.filePath : '';
+  if (!filePath || !filePath.endsWith('.mp4') || !fs.existsSync(filePath)) return;
+  const iconPath = path.join(app.getAppPath(), 'build', 'icon.png');
+  try {
+    ev.sender.startDrag({
+      file: filePath,
+      icon: fs.existsSync(iconPath) ? iconPath : undefined,
+    });
+  } catch { /* ignore drag error */ }
+});
