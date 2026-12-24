@@ -85,6 +85,14 @@ import {
   WORKSPACE_ACCENT_THEMES,
   type WorkspaceAccentId,
 } from './utils/timelineUxV2';
+import {
+  formatCanvasResolutionBadge,
+  getExportMilestoneAnnouncement,
+  HIGH_CONTRAST_STORAGE_KEY,
+  QUICK_START_TEMPLATES,
+  resetStudioLocalStorage,
+  STUDIO_CHANGELOG,
+} from './utils/polishAccessibilityV2';
 import type {
   AspectRatio,
   AudioSettings,
@@ -208,6 +216,16 @@ export default function App() {
   const [rippleDelete, setRippleDelete] = useState(true);
   const [shortcutsModalOpen, setShortcutsModalOpen] = useState(false);
   const [miniPipOpen, setMiniPipOpen] = useState(false);
+  const [highContrast, setHighContrast] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(HIGH_CONTRAST_STORAGE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [changelogOpen, setChangelogOpen] = useState(false);
+  const [resetConfirmStep, setResetConfirmStep] = useState<0 | 1 | 2>(0);
+  const [actionToast, setActionToast] = useState<string | null>(null);
   const [accentTheme, setAccentTheme] = useState<WorkspaceAccentId>(() => {
     try {
       const saved = localStorage.getItem(WORKSPACE_ACCENT_STORAGE_KEY) as WorkspaceAccentId | null;
@@ -236,6 +254,11 @@ export default function App() {
   useEffect(() => {
     document.documentElement.style.setProperty('--studio-accent', WORKSPACE_ACCENT_THEMES[accentTheme].hex);
   }, [accentTheme]);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('high-contrast', highContrast);
+    try { localStorage.setItem(HIGH_CONTRAST_STORAGE_KEY, highContrast ? '1' : '0'); } catch {}
+  }, [highContrast]);
 
 
   useEffect(() => {
@@ -2029,6 +2052,32 @@ export default function App() {
           >
             ?
           </button>
+          <span
+            className="hidden lg:inline-block px-2 py-1 rounded-md text-[10px] font-mono bg-white/[0.04] border border-white/[0.08] text-sky-300"
+            title="Live Canvas Output Resolution"
+          >
+            {formatCanvasResolutionBadge(aspectRatio, exportResolution)}
+          </span>
+          <button
+            type="button"
+            onClick={() => setHighContrast((v) => !v)}
+            className={`px-2 py-1 rounded-md text-[11px] border transition-colors whitespace-nowrap ${
+              highContrast
+                ? 'bg-white text-black border-white font-semibold'
+                : 'bg-white/[0.05] border-white/[0.08] text-[#D1D5DB]'
+            }`}
+            title="Toggle High-Contrast Accessibility Theme"
+          >
+            HC
+          </button>
+          <button
+            type="button"
+            onClick={() => setChangelogOpen(true)}
+            className="px-2 py-1 rounded-md text-[11px] font-mono bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-200 whitespace-nowrap"
+            title="View Release Notes & Changelog (v1 → v31)"
+          >
+            v31
+          </button>
           <button
             type="button"
             onClick={() => {
@@ -2817,6 +2866,129 @@ export default function App() {
             >
               {isPlaying ? 'Pause' : 'Play'}
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* 98. Screen-Reader Live Region for Export Progress */}
+      <div className="sr-only" aria-live="polite" aria-atomic="true">
+        {isExporting ? getExportMilestoneAnnouncement(exportProgress, false) || '' : ''}
+      </div>
+
+      {/* 95. Undo/Redo Action Toast */}
+      {actionToast && (
+        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-3.5 py-2 rounded-lg bg-[#151920] border border-white/[0.15] text-xs text-white shadow-xl fs-panel-animate">
+          {actionToast}
+        </div>
+      )}
+
+      {/* 100. Built-In Release Notes / Changelog Modal + 97 Quick-Start + 99 Two-Step Reset */}
+      {changelogOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+          onClick={() => {
+            setChangelogOpen(false);
+            setResetConfirmStep(0);
+          }}
+        >
+          <div
+            className="w-full max-w-lg max-h-[82vh] overflow-y-auto rounded-xl bg-[#151920] border border-white/[0.12] p-5 space-y-4 shadow-2xl fs-panel-animate"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-white">FrameScript Studio · Release Notes (v31)</h2>
+              <button
+                type="button"
+                onClick={() => {
+                  setChangelogOpen(false);
+                  setResetConfirmStep(0);
+                }}
+                className="text-xs text-[#9CA3AF] hover:text-white"
+              >
+                Close
+              </button>
+            </div>
+
+            {/* 97. Interactive Quick-Start Templates */}
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-medium text-[#9CA3AF]">Quick-Start Starter Templates</div>
+              <div className="grid grid-cols-3 gap-2">
+                {QUICK_START_TEMPLATES.map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    onClick={() => {
+                      setTitle(tpl.title);
+                      setScript(tpl.script);
+                      setAspectRatio(tpl.aspectRatio);
+                      setChangelogOpen(false);
+                      setActionToast(`Loaded template: ${tpl.label}`);
+                      setTimeout(() => setActionToast(null), 2200);
+                    }}
+                    className="p-2 rounded-lg bg-[#0E1013] hover:bg-white/[0.08] border border-white/[0.08] text-left space-y-0.5"
+                  >
+                    <div className="text-[10px] font-mono text-amber-300">{tpl.badge}</div>
+                    <div className="text-[11px] font-semibold text-white leading-tight">{tpl.label}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Changelog list */}
+            <div className="space-y-2.5">
+              {STUDIO_CHANGELOG.map((rel) => (
+                <div key={rel.version} className="p-3 rounded-lg bg-[#0E1013] border border-white/[0.06] space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-white">{rel.title}</span>
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-mono text-[10px]">
+                      {rel.version}
+                    </span>
+                  </div>
+                  <ul className="list-disc list-inside text-[11px] text-[#CBD5E1] space-y-0.5">
+                    {rel.highlights.map((h) => (
+                      <li key={h}>{h}</li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </div>
+
+            {/* 99. Two-Step Global Reset-to-Defaults Safeguard */}
+            <div className="pt-2 border-t border-white/[0.08] flex items-center justify-between gap-2">
+              <span className="text-[11px] text-[#9CA3AF]">Reset local presets &amp; cached settings</span>
+              {resetConfirmStep === 0 ? (
+                <button
+                  type="button"
+                  onClick={() => setResetConfirmStep(1)}
+                  className="px-2.5 py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-[11px] text-rose-200"
+                >
+                  Reset to Defaults...
+                </button>
+              ) : (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setResetConfirmStep(0)}
+                    className="px-2 py-1 rounded bg-white/[0.08] text-[11px] text-white"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const count = resetStudioLocalStorage();
+                      setResetConfirmStep(0);
+                      setChangelogOpen(false);
+                      setActionToast(`Cleared ${count} saved setting(s).`);
+                      setTimeout(() => setActionToast(null), 2500);
+                    }}
+                    className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 text-[11px] font-semibold text-white"
+                  >
+                    Confirm Reset
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}

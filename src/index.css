@@ -60,3 +60,38 @@ input[type="range"] {
     transition-duration: 0.01ms !important;
   }
 }
+
+
+/* 93. Dynamic Focus Rings & Full Keyboard Navigation */
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--studio-accent, #E85D2A);
+  outline-offset: 2px;
+}
+
+/* 92. High-Contrast Accessibility Theme */
+html.high-contrast body {
+  background-color: #000000 !important;
+  color: #ffffff !important;
+}
+html.high-contrast * {
+  border-color: rgba(255, 255, 255, 0.35) !important;
+}
+
+/* 96. Smooth Micro-Animations on Panel & Modal Transitions */
+@keyframes fsPanelFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.fs-panel-animate {
+  animation: fsPanelFadeIn 160ms ease-out;
+}
