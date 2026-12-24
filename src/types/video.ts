@@ -242,6 +242,8 @@ export interface SceneItem {
   voiceFadeInSec?: number; // per-scene fade-in (0..1.5s)
   voiceFadeOutSec?: number; // per-scene fade-out (0..1.5s)
   stereoPan?: number; // -1..+1 stereo pan (auto -0.25/+0.25 for dual stickman)
+  colorTag?: 'hook' | 'data' | 'story' | 'quote' | 'cta' | 'none'; // scene color label
+  locked?: boolean; // lock finalized scene against accidental bulk edits
   voiceTakes?: Array<{
     id: string;
     audioBase64: string;

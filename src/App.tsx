@@ -76,6 +76,15 @@ import {
 import { loadSavedOutroTemplate, saveOutroTemplate } from './utils/distributionTools';
 import { createSponsorSlotScene } from './utils/scriptResearchV2';
 import { buildAudioStemsManifest, computeVoiceSpeedMatch } from './utils/audioDesignV2';
+import {
+  deleteSceneWithRippleMode,
+  KEYBOARD_SHORTCUTS,
+  loadAutosaveSnapshots,
+  pushAutosaveSnapshot,
+  WORKSPACE_ACCENT_STORAGE_KEY,
+  WORKSPACE_ACCENT_THEMES,
+  type WorkspaceAccentId,
+} from './utils/timelineUxV2';
 import type {
   AspectRatio,
   AudioSettings,
@@ -196,6 +205,38 @@ export default function App() {
     }
   });
   const [isRunningFullProduction, setIsRunningFullProduction] = useState(false);
+  const [rippleDelete, setRippleDelete] = useState(true);
+  const [shortcutsModalOpen, setShortcutsModalOpen] = useState(false);
+  const [miniPipOpen, setMiniPipOpen] = useState(false);
+  const [accentTheme, setAccentTheme] = useState<WorkspaceAccentId>(() => {
+    try {
+      const saved = localStorage.getItem(WORKSPACE_ACCENT_STORAGE_KEY) as WorkspaceAccentId | null;
+      return saved && saved in WORKSPACE_ACCENT_THEMES ? saved : 'orange';
+    } catch {
+      return 'orange';
+    }
+  });
+  // Press '?' anywhere outside inputs to toggle Keyboard Shortcut Cheat-Sheet
+  useEffect(() => {
+    const onQuestionKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === '?') {
+        e.preventDefault();
+        setShortcutsModalOpen((v) => !v);
+      } else if (e.key === 'Escape' && shortcutsModalOpen) {
+        setShortcutsModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onQuestionKey);
+    return () => window.removeEventListener('keydown', onQuestionKey);
+  }, [shortcutsModalOpen]);
+
+  // Apply custom workspace accent CSS variable
+  useEffect(() => {
+    document.documentElement.style.setProperty('--studio-accent', WORKSPACE_ACCENT_THEMES[accentTheme].hex);
+  }, [accentTheme]);
+
 
   useEffect(() => {
     const onOff = () => setIsOffline(true);
@@ -1944,6 +1985,50 @@ export default function App() {
           >
             {uiMode === 'pro' ? 'Pro Mode' : 'Simple Mode'}
           </button>
+          <select
+            value={accentTheme}
+            onChange={(e) => {
+              const next = e.target.value as WorkspaceAccentId;
+              setAccentTheme(next);
+              try { localStorage.setItem(WORKSPACE_ACCENT_STORAGE_KEY, next); } catch {}
+            }}
+            className="hidden md:block px-1.5 py-1 rounded-md text-[11px] bg-[#151920] border border-white/[0.08] text-[#D1D5DB]"
+            title="Workspace Theme Accent"
+          >
+            <option value="orange">Accent: Orange</option>
+            <option value="blue">Accent: Blue</option>
+            <option value="emerald">Accent: Emerald</option>
+            <option value="violet">Accent: Violet</option>
+          </select>
+          <button
+            type="button"
+            onClick={() => setMiniPipOpen((v) => !v)}
+            className={`px-2 py-1 rounded-md text-xs border transition-colors whitespace-nowrap ${
+              miniPipOpen ? 'bg-sky-500/20 border-sky-500/40 text-sky-200' : 'bg-white/[0.05] border-white/[0.08] text-[#D1D5DB]'
+            }`}
+            title="Toggle Floating Mini-Preview Picture-in-Picture"
+          >
+            PiP
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const snaps = pushAutosaveSnapshot({ title: title || 'Untitled', sceneCount: scenes.length, script, scenes });
+              addDebugLog('Autosave', `Saved checkpoint #${snaps.length} (${scenes.length} scenes).`, 'success');
+            }}
+            className="px-2 py-1 rounded-md text-xs bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[#D1D5DB] whitespace-nowrap"
+            title={`Save autosave checkpoint (${loadAutosaveSnapshots().length}/10 stored)`}
+          >
+            Snapshot
+          </button>
+          <button
+            type="button"
+            onClick={() => setShortcutsModalOpen(true)}
+            className="px-2 py-1 rounded-md text-xs font-mono bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[#D1D5DB]"
+            title="Keyboard Shortcuts (?)"
+          >
+            ?
+          </button>
           <button
             type="button"
             onClick={() => {
@@ -2673,6 +2758,65 @@ export default function App() {
                 ))}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* 44. Keyboard Shortcut Cheat-Sheet Modal (?) */}
+      {shortcutsModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
+          onClick={() => setShortcutsModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-xl bg-[#151920] border border-white/[0.12] p-5 space-y-3 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-white">Keyboard Shortcuts</h2>
+              <button
+                type="button"
+                onClick={() => setShortcutsModalOpen(false)}
+                className="text-xs text-[#9CA3AF] hover:text-white"
+              >
+                Close (Esc)
+              </button>
+            </div>
+            <div className="divide-y divide-white/[0.06]">
+              {KEYBOARD_SHORTCUTS.map((sc) => (
+                <div key={sc.keys} className="py-2 flex items-center justify-between text-xs">
+                  <span className="text-[#D1D5DB]">{sc.action}</span>
+                  <kbd className="px-2 py-0.5 rounded bg-[#0E1013] border border-white/[0.12] font-mono text-[11px] text-amber-300">
+                    {sc.keys}
+                  </kbd>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 47. Floating Mini-Preview Picture-in-Picture */}
+      {miniPipOpen && selectedScene && (
+        <div className="fixed bottom-5 right-5 z-40 w-64 rounded-lg bg-[#11141B]/95 border border-white/[0.14] shadow-2xl p-2.5 space-y-1.5 backdrop-blur">
+          <div className="flex items-center justify-between text-[10px] text-[#9CA3AF]">
+            <span className="font-semibold text-white truncate">Mini Preview · {selectedScene.photoCaption || 'Scene'}</span>
+            <button type="button" onClick={() => setMiniPipOpen(false)} className="hover:text-white">
+              ✕
+            </button>
+          </div>
+          <div className="text-[11px] text-[#E5E7EB] line-clamp-3 leading-snug">
+            {selectedScene.narration || '(No narration)'}
+          </div>
+          <div className="flex items-center justify-between text-[10px] font-mono text-amber-300">
+            <span>{currentTime.toFixed(1)}s</span>
+            <button
+              type="button"
+              onClick={() => (isPlaying ? stopPlayback() : startPlaybackFrom(currentTime))}
+              className="px-2 py-0.5 rounded bg-white/[0.08] hover:bg-white/[0.15] text-white"
+            >
+              {isPlaying ? 'Pause' : 'Play'}
+            </button>
           </div>
         </div>
       )}
