@@ -244,6 +244,17 @@ export interface SceneItem {
   stereoPan?: number; // -1..+1 stereo pan (auto -0.25/+0.25 for dual stickman)
   colorTag?: 'hook' | 'data' | 'story' | 'quote' | 'cta' | 'none'; // scene color label
   locked?: boolean; // lock finalized scene against accidental bulk edits
+  easingPreset?: 'linear' | 'ease-in' | 'ease-out' | 'ease-in-out' | 'snappy' | 'cinematic' | 'overshoot';
+  keyframes?: Array<{
+    timeSec: number;
+    scale?: number;
+    offsetX?: number;
+    offsetY?: number;
+    opacity?: number;
+    rotationDeg?: number;
+    easing?: 'linear' | 'ease-in' | 'ease-out' | 'ease-in-out' | 'snappy' | 'cinematic' | 'overshoot';
+    bezier?: [number, number, number, number];
+  }>;
   voiceTakes?: Array<{
     id: string;
     audioBase64: string;
