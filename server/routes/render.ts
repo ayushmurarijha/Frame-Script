@@ -146,4 +146,42 @@ export function registerRenderRoutes(app: Express): void {
     cleanupRenderJob(String(req.params.jobId || ''));
     res.json({ ok: true });
   });
+
+  // 51. Binary Blob Frame Upload (ArrayBuffer) — avoids base64 JSON bloat
+  app.post(
+    '/api/render/binary-frames',
+    express.raw({ type: 'application/octet-stream', limit: '64mb' }),
+    (req, res) => {
+      try {
+        const jobId = String(req.headers['x-render-job-id'] || '');
+        const sceneIndex = clampInt(Number(req.headers['x-scene-index']), 0, 5000, 0);
+        const startFrame = clampInt(Number(req.headers['x-start-frame']), 0, 500000, 0);
+        if (!isValidJobId(jobId)) {
+          res.status(400).json({ error: 'Invalid jobId header' });
+          return;
+        }
+        const raw = req.body as Buffer;
+        if (!Buffer.isBuffer(raw) || raw.byteLength < 4) {
+          res.status(400).json({ error: 'Empty binary frame payload' });
+          return;
+        }
+        const count = raw.readUInt32LE(0);
+        const framesBase64: string[] = [];
+        let offset = 4;
+        for (let i = 0; i < count && offset + 4 <= raw.byteLength; i++) {
+          const len = raw.readUInt32LE(offset);
+          offset += 4;
+          if (offset + len > raw.byteLength) break;
+          framesBase64.push(raw.subarray(offset, offset + len).toString('base64'));
+          offset += len;
+        }
+        const written = appendSceneFrames({ jobId, sceneIndex, startFrameIndex: startFrame, framesDataUrls: framesBase64 });
+        res.json({ ok: true, written, mode: 'binary' });
+      } catch (err: unknown) {
+        logStructuredError('render-binary-frames', err);
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Binary frame upload failed' });
+      }
+    },
+  );
+
 }
