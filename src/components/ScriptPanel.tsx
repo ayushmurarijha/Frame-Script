@@ -1,5 +1,17 @@
 import { useMemo, useState } from 'react';
 import {
+  applySeriesFraming,
+  computeScriptDiffAgainstScenes,
+  computeSpokenClarityScore,
+  computeTargetRuntimePacing,
+  detectBusinessJargon,
+  extractStressMarkers,
+  findUncitedFactClaims,
+  generateHookAbVariants,
+  importMarkdownScript,
+  loadSeriesTemplates,
+} from '../utils/scriptResearchV2';
+import {
   ChevronDown,
   ChevronUp,
   Film,
@@ -76,6 +88,10 @@ interface ScriptPanelProps {
   onChangeMusicMood: (mood: MusicMood) => void;
   onChangeNarrator: (next: NarratorAvatarSettings) => void;
   onGenerate: () => void;
+  onRunFullProduction?: () => void;
+  isRunningFullProduction?: boolean;
+  uiMode?: 'simple' | 'pro';
+  onInsertSponsorSlot?: (brandName: string, durationSec: 30 | 60) => void;
   onCancelGeneration: () => void;
   onLog?: (stage: string, message: string, level?: 'info' | 'success' | 'warn' | 'error') => void;
 }
@@ -115,6 +131,10 @@ export function ScriptPanel({
   onChangeMusicMood,
   onChangeNarrator,
   onGenerate,
+  onRunFullProduction,
+  isRunningFullProduction = false,
+  uiMode = 'pro',
+  onInsertSponsorSlot,
   onCancelGeneration,
   onLog,
 }: ScriptPanelProps) {
@@ -278,6 +298,22 @@ export function ScriptPanel({
       setWriterProgressText('');
     }
   };
+
+  const [researchLabOpen, setResearchLabOpen] = useState(false);
+  const [targetMinutes, setTargetMinutes] = useState(8);
+  const [sponsorBrand, setSponsorBrand] = useState('');
+  const [sponsorDur, setSponsorDur] = useState<30 | 60>(30);
+  const [selectedSeriesId, setSelectedSeriesId] = useState('business-case-study');
+  const [stressSyncMsg, setStressSyncMsg] = useState<string | null>(null);
+  const seriesTemplates = useMemo(() => loadSeriesTemplates(), []);
+  const uncitedClaims = useMemo(() => findUncitedFactClaims(script), [script]);
+  const clarityReport = useMemo(() => computeSpokenClarityScore(script), [script]);
+  const hookVariants = useMemo(() => generateHookAbVariants(title, script), [title, script]);
+  const jargonMatches = useMemo(() => detectBusinessJargon(script), [script]);
+  const pacingReport = useMemo(() => computeTargetRuntimePacing(script, targetMinutes), [script, targetMinutes]);
+  const stressInfo = useMemo(() => extractStressMarkers(script), [script]);
+  const scriptDiff = useMemo(() => computeScriptDiffAgainstScenes(script, scenes), [script, scenes]);
+  const modifiedSceneCount = scriptDiff.filter((d) => d.needsRevoice).length;
 
   return (
     <div className="flex flex-col gap-5 p-5">
@@ -1014,6 +1050,214 @@ export function ScriptPanel({
               </>
             )}
           </button>
+      {/* Script & Research Lab v2 (10 Pro Tools) */}
+      {uiMode === 'pro' && (
+        <div className="rounded-md border border-white/[0.08] bg-[#101318] p-3 space-y-2.5">
+          <button
+            type="button"
+            onClick={() => setResearchLabOpen((v) => !v)}
+            className="w-full flex items-center justify-between text-xs font-semibold text-white"
+          >
+            <span>Research &amp; Script Lab (v2)</span>
+            <span className="text-[10px] font-mono text-amber-300">
+              Clarity {clarityReport.score}/100 · {uncitedClaims.length} uncited · {researchLabOpen ? 'Hide' : 'Open'}
+            </span>
+          </button>
+
+          {researchLabOpen && (
+            <div className="space-y-3 pt-2 border-t border-white/[0.06] text-[11px]">
+              {/* 1 & 2. Spoken Clarity + Fact-Check Claims */}
+              <div className="p-2 rounded bg-[#0E1013] border border-white/[0.06] space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="font-medium text-[#E5E7EB]">Spoken Clarity: {clarityReport.gradeLabel}</span>
+                  <span className="font-mono text-emerald-300">{clarityReport.avgWordsPerSentence} words/sent</span>
+                </div>
+                <div className="text-[10px] text-[#9CA3AF]">{clarityReport.tip}</div>
+                {uncitedClaims.length > 0 && (
+                  <div className="pt-1 text-[10px] text-amber-300">
+                    ⚠ {uncitedClaims.length} uncited figure(s): {uncitedClaims.slice(0, 3).map((c) => c.matchedFigures.join(', ')).join(' · ')}
+                  </div>
+                )}
+              </div>
+
+              {/* 3. Hook A/B Variant Generator */}
+              <div className="space-y-1.5">
+                <div className="font-medium text-[#E5E7EB]">Hook A/B Variants (1-click prepend)</div>
+                <div className="space-y-1">
+                  {hookVariants.map((hv) => (
+                    <button
+                      key={hv.id}
+                      type="button"
+                      onClick={() => onChangeScript(`${hv.text}
+
+${script.trim()}`)}
+                      className="w-full text-left p-2 rounded bg-[#0E1013] hover:bg-white/[0.06] border border-white/[0.06]"
+                    >
+                      <div className="flex items-center justify-between text-[10px] text-amber-300 font-mono">
+                        <span>{hv.label}</span>
+                        <span>~{hv.estimatedSec}s</span>
+                      </div>
+                      <div className="text-[10px] text-[#D1D5DB] line-clamp-2 mt-0.5">{hv.text}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* 5. Markdown / Notion Importer */}
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[#9CA3AF]">Markdown / Notion Format</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const imported = importMarkdownScript(script);
+                    if (imported.title) onChangeTitle(imported.title);
+                    onChangeScript(imported.normalizedScript);
+                  }}
+                  className="px-2 py-1 rounded bg-white/[0.07] hover:bg-white/[0.14] text-white text-[10px]"
+                >
+                  Convert Markdown → Script
+                </button>
+              </div>
+
+              {/* 6. Jargon Simplifier */}
+              {jargonMatches.length > 0 && (
+                <div className="p-2 rounded bg-[#0E1013] border border-white/[0.06] space-y-1">
+                  <div className="font-medium text-sky-300">Jargon Detected ({jargonMatches.length})</div>
+                  {jargonMatches.slice(0, 3).map((jm) => (
+                    <div key={jm.term} className="text-[10px] text-[#CBD5E1]">
+                      <strong>{jm.term}</strong>: {jm.hinglishExplanation}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* 7. Target-Length Auto-Pacer */}
+              <div className="p-2 rounded bg-[#0E1013] border border-white/[0.06] space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[#E5E7EB]">Target Runtime (min):</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={30}
+                    value={targetMinutes}
+                    onChange={(e) => setTargetMinutes(Math.max(1, Number(e.target.value) || 5))}
+                    className="w-14 px-1.5 py-0.5 rounded bg-[#151920] border border-white/[0.1] text-right font-mono text-white"
+                  />
+                </div>
+                <div className="text-[10px] font-mono text-[#9CA3AF]">
+                  {pacingReport.actualWords}/{pacingReport.targetWords} words ({pacingReport.deltaWords >= 0 ? `+${pacingReport.deltaWords}` : pacingReport.deltaWords}) ·{' '}
+                  <span className={pacingReport.status === 'On Target' ? 'text-emerald-400' : 'text-amber-300'}>
+                    {pacingReport.status}
+                  </span>
+                </div>
+              </div>
+
+              {/* 8. Recurring Series Intro/Outro Memory */}
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={selectedSeriesId}
+                  onChange={(e) => setSelectedSeriesId(e.target.value)}
+                  className="flex-1 px-2 py-1 rounded bg-[#0E1013] border border-white/[0.1] text-[#E5E7EB]"
+                >
+                  {seriesTemplates.map((st) => (
+                    <option key={st.id} value={st.id}>
+                      {st.name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const tpl = seriesTemplates.find((t) => t.id === selectedSeriesId);
+                    if (tpl) onChangeScript(applySeriesFraming(script, tpl));
+                  }}
+                  className="px-2 py-1 rounded bg-white/[0.08] hover:bg-white/[0.14] text-white text-[10px] whitespace-nowrap"
+                >
+                  Apply Intro/Outro
+                </button>
+              </div>
+
+              {/* 4. Sponsor / Ad-Read Slot Inserter */}
+              {onInsertSponsorSlot && (
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={sponsorBrand}
+                    onChange={(e) => setSponsorBrand(e.target.value)}
+                    placeholder="Sponsor brand..."
+                    className="flex-1 min-w-0 px-2 py-1 rounded bg-[#0E1013] border border-white/[0.1] text-[#E5E7EB]"
+                  />
+                  <select
+                    value={sponsorDur}
+                    onChange={(e) => setSponsorDur(Number(e.target.value) === 60 ? 60 : 30)}
+                    className="px-1.5 py-1 rounded bg-[#0E1013] border border-white/[0.1] text-[#E5E7EB]"
+                  >
+                    <option value={30}>30s</option>
+                    <option value={60}>60s</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => onInsertSponsorSlot(sponsorBrand || 'Sponsor', sponsorDur)}
+                    className="px-2 py-1 rounded bg-[#E85D2A]/25 hover:bg-[#E85D2A]/40 text-amber-200 text-[10px] whitespace-nowrap"
+                  >
+                    + Ad Slot
+                  </button>
+                </div>
+              )}
+
+              {/* 9. Pronunciation Stress Marker Sync */}
+              {stressInfo.markers.length > 0 && (
+                <div className="flex items-center justify-between gap-2 p-2 rounded bg-[#0E1013] border border-white/[0.06]">
+                  <span className="text-[10px] text-emerald-300">
+                    {stressInfo.markers.length} stress cue(s) found (e.g. {stressInfo.markers[0].raw})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const existing = await fetch('/api/pronunciation').then((r) => (r.ok ? r.json() : { entries: {} }));
+                        const merged = { ...(existing.entries || {}), ...stressInfo.pronunciationPatch };
+                        await fetch('/api/pronunciation', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ entries: merged }),
+                        });
+                        onChangeScript(stressInfo.cleanedScript);
+                        setStressSyncMsg('Synced to pronunciation.json!');
+                      } catch {
+                        setStressSyncMsg('Sync failed.');
+                      }
+                    }}
+                    className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-200 text-[10px]"
+                  >
+                    Sync to Dict
+                  </button>
+                </div>
+              )}
+              {stressSyncMsg && <div className="text-[10px] text-emerald-300">{stressSyncMsg}</div>}
+
+              {/* 10. Script Diff Viewer */}
+              {scenes.length > 0 && (
+                <div className="text-[10px] font-mono text-[#9CA3AF]">
+                  Diff vs. Storyboard: <strong className={modifiedSceneCount > 0 ? 'text-amber-300' : 'text-emerald-400'}>{modifiedSceneCount}</strong> scene(s) modified and need re-voicing.
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+          {onRunFullProduction && (
+            <button
+              type="button"
+              disabled={isGenerating || isRunningFullProduction || !script.trim()}
+              onClick={onRunFullProduction}
+              className="w-full py-2 px-3 rounded-md bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 disabled:opacity-45 text-xs font-semibold text-emerald-200 transition-colors"
+              title="1-Click Pipeline: Generate Storyboard -> Generate All Voices"
+            >
+              {isRunningFullProduction ? 'Running Full Production Pipeline...' : '⚡ 1-Click Full Production (Script → Voices)'}
+            </button>
+          )}
           {isGenerating && (
             <button
               type="button"

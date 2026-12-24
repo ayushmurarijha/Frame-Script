@@ -74,6 +74,7 @@ import {
   type SavedProjectSummary,
 } from './utils/timelineEditorOps';
 import { loadSavedOutroTemplate, saveOutroTemplate } from './utils/distributionTools';
+import { createSponsorSlotScene } from './utils/scriptResearchV2';
 import type {
   AspectRatio,
   AudioSettings,
@@ -186,6 +187,14 @@ export default function App() {
   const redoStackRef = useRef<SceneItem[][]>([]);
   const [dashboardOpen, setDashboardOpen] = useState(false);
   const [isOffline, setIsOffline] = useState(() => (typeof navigator !== 'undefined' ? !navigator.onLine : false));
+  const [uiMode, setUiMode] = useState<'simple' | 'pro'>(() => {
+    try {
+      return localStorage.getItem('framescript_ui_mode') === 'simple' ? 'simple' : 'pro';
+    } catch {
+      return 'pro';
+    }
+  });
+  const [isRunningFullProduction, setIsRunningFullProduction] = useState(false);
 
   useEffect(() => {
     const onOff = () => setIsOffline(true);
@@ -1921,6 +1930,22 @@ export default function App() {
           <button
             type="button"
             onClick={() => {
+              const next = uiMode === 'pro' ? 'simple' : 'pro';
+              setUiMode(next);
+              try { localStorage.setItem('framescript_ui_mode', next); } catch {}
+            }}
+            className={`px-2 py-1 rounded-md text-xs font-medium border transition-colors whitespace-nowrap ${
+              uiMode === 'pro'
+                ? 'text-amber-200 bg-amber-500/15 border-amber-500/35'
+                : 'text-[#D1D5DB] bg-white/[0.05] border-white/[0.08]'
+            }`}
+            title="Switch between Simple Mode (clean daily workspace) and Pro Mode (all 100 tools)"
+          >
+            {uiMode === 'pro' ? 'Pro Mode' : 'Simple Mode'}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
               setRecentProjects(loadRecentProjects());
               setDashboardOpen(true);
             }}
@@ -2115,6 +2140,30 @@ export default function App() {
               }}
               onChangeMusicMood={(musicMood) => setAudio((prev) => ({ ...prev, musicMood }))}
               onChangeNarrator={setNarrator}
+              uiMode={uiMode}
+              onInsertSponsorSlot={(brand, dur) => {
+                const slot = createSponsorSlotScene(brand, dur, makeSceneId);
+                setScenes((prev) => {
+                  const mid = Math.max(1, Math.floor(prev.length / 2));
+                  return [...prev.slice(0, mid), slot, ...prev.slice(mid)];
+                });
+                setSelectedSceneId(slot.id);
+                addDebugLog('Sponsor', `Inserted ${dur}s mid-roll sponsor slot for "${brand}".`, 'success');
+              }}
+              isRunningFullProduction={isRunningFullProduction}
+              onRunFullProduction={async () => {
+                if (isRunningFullProduction || !script.trim()) return;
+                setIsRunningFullProduction(true);
+                try {
+                  addDebugLog('Pipeline', '1-Click Full Production started: generating storyboard...', 'info');
+                  await handleGenerateVideo();
+                  addDebugLog('Pipeline', 'Storyboard ready — generating missing voiceovers...', 'info');
+                  await handleGenerateMissingVoices();
+                  addDebugLog('Pipeline', '1-Click Full Production complete!', 'success');
+                } finally {
+                  setIsRunningFullProduction(false);
+                }
+              }}
               onGenerate={() => void handleGenerateVideo()}
               onCancelGeneration={handleCancelGeneration}
               onLog={addDebugLog}

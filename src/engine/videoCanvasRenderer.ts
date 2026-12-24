@@ -32,6 +32,35 @@ import {
   getSmartFaceFocalPoint,
 } from '../utils/visualIntelligence';
 import { resolveFirstAppearanceLowerThird } from '../utils/motionTemplatesData';
+import { getCustomSceneTemplate } from './templatePluginLoader';
+import {
+  renderGlitchRgbTransition,
+  renderMotionGraphicsV2Template,
+  renderPersistentWatermark,
+  renderStockTickerOverlay,
+} from './motionGraphicsV2';
+
+// Offscreen looping muted <video> cache for Stock Video B-Roll playback on canvas
+const videoElementCache = new Map<string, HTMLVideoElement>();
+
+function getOrLoadVideoElement(url: string): HTMLVideoElement | null {
+  if (typeof document === 'undefined' || !url) return null;
+  let vid = videoElementCache.get(url);
+  if (!vid) {
+    vid = document.createElement('video');
+    vid.crossOrigin = 'anonymous';
+    vid.muted = true;
+    vid.loop = true;
+    vid.playsInline = true;
+    vid.preload = 'auto';
+    vid.src = url;
+    void vid.play().catch(() => {});
+    videoElementCache.set(url, vid);
+  } else if (vid.paused && vid.readyState >= 2) {
+    void vid.play().catch(() => {});
+  }
+  return vid.readyState >= 2 && vid.videoWidth > 0 ? vid : null;
+}
 
 export function getCanvasDimensions(
   aspectRatio: AspectRatio,
@@ -534,6 +563,49 @@ function renderSceneVisualBody(
   voiceBuffer?: AudioBuffer,
   syncOffsetMs = 0,
 ) {
+  // 1) Custom Template Plugin Hook (templates/ plugin loader)
+  const customTplId = scene.storyMotion?.template;
+  const customRenderer = getCustomSceneTemplate(customTplId);
+  if (customRenderer) {
+    customRenderer(ctx, width, height, scene, localTime, imageCache);
+    return;
+  }
+
+  // 1b) Motion Graphics V2 Templates (Newspaper, Map, Timeline, Social, Share-Split, Split-Screen)
+  if (renderMotionGraphicsV2Template(ctx, width, height, scene, localTime, imageCache)) {
+    if (scene.tickerText) {
+      renderStockTickerOverlay(ctx, width, height, scene.tickerText, localTime);
+    }
+    if (scene.transition === 'glitch-rgb') {
+      renderGlitchRgbTransition(ctx, width, height, localTime);
+    }
+    return;
+  }
+
+  // 2) Looping Muted Stock Video B-Roll Playback on Canvas
+  if (scene.videoUrl && (scene.visualType === 'cinematic' || scene.visualType === 'celebrity')) {
+    const vid = getOrLoadVideoElement(scene.videoUrl);
+    if (vid) {
+      const boxRatio = width / Math.max(1, height);
+      const vidRatio = vid.videoWidth / Math.max(1, vid.videoHeight);
+      let dw = width;
+      let dh = height;
+      if (vidRatio > boxRatio) {
+        dw = height * vidRatio;
+      } else {
+        dh = width / vidRatio;
+      }
+      ctx.save();
+      ctx.drawImage(vid, (width - dw) / 2, (height - dh) / 2, dw, dh);
+      const scrim = ctx.createLinearGradient(0, height * 0.55, 0, height);
+      scrim.addColorStop(0, 'rgba(0,0,0,0)');
+      scrim.addColorStop(1, 'rgba(0,0,0,0.62)');
+      ctx.fillStyle = scrim;
+      ctx.fillRect(0, 0, width, height);
+      ctx.restore();
+      return;
+    }
+  }
   const duration = Math.max(0.5, scene.duration);
   const speechProgress = computeSpeechSyncedProgress(scene, localTime, duration);
   const { firstVoicedSec } = computeSpeechWindowBounds(scene, duration);

@@ -52,7 +52,13 @@ export type StoryMotionTemplate =
   | 'kinetic-beats'
   | 'versus-clash'
   | 'photo-collage-drift'
-  | 'spotlight-reveal';
+  | 'spotlight-reveal'
+  | 'newspaper-cutout'
+  | 'annotated-map'
+  | 'timeline-scrubber'
+  | 'social-post'
+  | 'share-split'
+  | 'split-screen';
 
 export type DioramaSetting =
   | 'cityscape'
@@ -99,7 +105,8 @@ export type SceneTransition =
   | 'zoom-cut'
   | 'whip-pan'
   | 'film-dissolve'
-  | 'wipe-reveal';
+  | 'wipe-reveal'
+  | 'glitch-rgb';
 
 export type StickmanAction =
   | 'explaining'
@@ -226,6 +233,11 @@ export interface SceneItem {
   speechRate?: number; // per-scene speaking speed multiplier (0.85..1.25, default 1.0)
   voiceNameOverride?: VoiceName; // optional second speaker voice for dialogue/quotes
   waveformPeaks?: number[]; // compact 24-bar audio waveform peaks for timeline card preview
+  isSponsorSlot?: boolean; // mid-roll sponsor/ad-read card
+  excludeFromChapters?: boolean; // skip this scene in YouTube chapter timestamps
+  focalPoint?: { x: number; y: number }; // 0..1 Ken Burns face/subject anchor
+  secondaryPhotoUrl?: string; // second image for Dual-Image Split-Screen
+  tickerText?: string; // optional scrolling stock/market ticker overlay
   voiceTakes?: Array<{
     id: string;
     audioBase64: string;
@@ -245,6 +257,10 @@ export interface SubtitleSettings {
   uppercase: boolean;
   syncOffsetMs: number; // fine-tune audio/subtitle offset in ms (-400..+400)
   watermarkHandle?: string; // optional subtle corner @handle overlay
+  watermarkCorner?: 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
+  watermarkOpacity?: number; // 0.1 to 1.0
+  watermarkScale?: number; // 0.7 to 1.5
+  watermarkHideOnOutro?: boolean; // auto-hide during final 15s end-screen
   filmGrainVignette?: boolean; // toggle subtle 35mm grain & vignette over stock photos
   fontFamily?: SubtitleFontFamily; // curated Google Font family
   frostedGlass?: boolean; // optional blurred frosted-glass backdrop behind broadcast-box
