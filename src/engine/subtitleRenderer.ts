@@ -182,7 +182,9 @@ export function renderSubtitles(
   const lines: Array<typeof displayWords> = [];
   let currentLine: typeof displayWords = [];
   let currentWidth = 0;
-  const spaceW = ctx.measureText(' ').width;
+  // creator-pop draws a thick outline and scales the active word, which visually eats the gap
+  // between words at low resolutions, so it gets a wider space.
+  const spaceW = ctx.measureText(' ').width + (settings.preset === 'creator-pop' ? fontSize * 0.16 : 0);
 
   for (const w of displayWords) {
     const ww = ctx.measureText(w.label).width;
@@ -212,10 +214,9 @@ export function renderSubtitles(
   const startY = anchorY - totalBlockH / 2 + lineHeight / 2;
 
   // Compute max line width for broadcast box
-  const lineWidths = lines.map((ln) => {
-    const joined = ln.map((w) => w.label).join(' ');
-    return ctx.measureText(joined).width;
-  });
+  const lineWidths = lines.map(
+    (ln) => ln.reduce((sum, w) => sum + ctx.measureText(w.label).width, 0) + Math.max(0, ln.length - 1) * spaceW,
+  );
   const widest = Math.max(...lineWidths, 80);
 
   if (settings.preset === 'broadcast-box') {
@@ -276,7 +277,7 @@ export function renderSubtitles(
           ctx.scale(1.07, 1.07);
           ctx.translate(-(x + wordW / 2), -y);
         }
-        ctx.lineWidth = Math.max(5 * resScale, fontSize * 0.16);
+        ctx.lineWidth = Math.max(4 * resScale, fontSize * 0.13);
         ctx.strokeStyle = 'rgba(0, 0, 0, 0.92)';
         ctx.lineJoin = 'round';
         ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';

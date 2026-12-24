@@ -1,6 +1,7 @@
 import { type ChangeEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { suggestPhoneticHints } from '../utils/voiceIntelligence';
 import { AMBIENCE_PRESETS, VOICE_EQ_PRESETS, type LoudnessMetrics } from '../utils/audioMastering';
+import type { StatIssue } from '../utils/statCheck.ts';
 import { Loader2, Mic, Music, Play, Square, Upload, UserRound, X } from 'lucide-react';
 import {
   MUSIC_MOOD_OPTIONS,
@@ -36,6 +37,8 @@ interface AudioPanelProps {
   onGenerateMissingVoices: () => void;
   pacingIssueCount?: number;
   onSplitLongScenes?: () => void;
+  statIssues?: StatIssue[];
+  onFixStatNumbers?: () => void;
   onCancelGeneration: () => void;
   onUploadCustomVoiceover: (file: File) => void;
   onToggleMusicPreview: () => void;
@@ -65,6 +68,8 @@ export function AudioPanel({
   onGenerateMissingVoices,
   pacingIssueCount = 0,
   onSplitLongScenes,
+  statIssues = [],
+  onFixStatNumbers,
   onCancelGeneration,
   onUploadCustomVoiceover,
   onToggleMusicPreview,
@@ -548,6 +553,29 @@ export function AudioPanel({
             className="px-3 py-2.5 rounded-md border border-amber-500/35 bg-amber-500/10 text-xs text-amber-200 leading-relaxed"
           >
             {voiceError}
+          </div>
+        )}
+
+        {statIssues.length > 0 && onFixStatNumbers && (
+          <div className="px-3 py-2.5 rounded-md border border-red-500/40 bg-red-500/10 text-xs text-red-200 leading-relaxed space-y-2">
+            <div className="font-semibold">
+              {statIssues.length} card par aisa number hai jo narration mein bola hi nahi gaya (AI ne galat likha ho sakta hai):
+            </div>
+            <ul className="space-y-0.5 text-[11px] text-red-100/90">
+              {statIssues.slice(0, 6).map((i) => (
+                <li key={`${i.sceneId}-${i.field}`}>
+                  Scene {i.index + 1}: "{i.text}"{i.suggestion ? ` → "${i.suggestion}"` : ''}
+                </li>
+              ))}
+              {statIssues.length > 6 && <li>...aur {statIssues.length - 6}</li>}
+            </ul>
+            <button
+              type="button"
+              onClick={onFixStatNumbers}
+              className="w-full py-1.5 px-3 rounded-md bg-red-500/90 hover:bg-red-400 text-white font-semibold transition-colors"
+            >
+              Numbers narration ke hisaab se theek karein ({statIssues.length})
+            </button>
           </div>
         )}
 
