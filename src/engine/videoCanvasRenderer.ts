@@ -33,6 +33,7 @@ import {
 } from '../utils/visualIntelligence';
 import { resolveFirstAppearanceLowerThird } from '../utils/motionTemplatesData';
 import { getCustomSceneTemplate } from './templatePluginLoader';
+import { renderSubtitleSafeMarginGrid } from '../utils/subtitleTypographyV2';
 import {
   renderGlitchRgbTransition,
   renderMotionGraphicsV2Template,

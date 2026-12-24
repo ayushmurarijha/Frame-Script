@@ -1,3 +1,4 @@
+import { buildClickableTranscriptWords } from '../utils/subtitleTypographyV2';
 import { useState } from 'react';
 import {
   CURATED_SUBTITLE_FONTS,
@@ -19,6 +20,7 @@ interface SubtitlePanelProps {
   subtitles: SubtitleSettings;
   scenes?: SceneItem[];
   onChange: (next: SubtitleSettings) => void;
+  onSeekToTime?: (timeSec: number) => void;
 }
 
 function formatSrtTime(sec: number): string {
@@ -65,7 +67,7 @@ const ACCENT_SWATCHES = [
   { color: '#FFFFFF', name: 'Pure White' },
 ];
 
-export function SubtitlePanel({ subtitles, scenes = [], onChange }: SubtitlePanelProps) {
+export function SubtitlePanel({ subtitles, scenes = [], onChange, onSeekToTime }: SubtitlePanelProps) {
   const [brandPresets, setBrandPresets] = useState(() => loadSavedBrandPresets());
   const [newPresetName, setNewPresetName] = useState('');
 
@@ -429,6 +431,126 @@ export function SubtitlePanel({ subtitles, scenes = [], onChange }: SubtitlePane
             className="w-4 h-4 accent-[#E85D2A] rounded shrink-0"
           />
         </label>
+      </div>
+      {/* Typography & Captions Lab (v2: Items 31-40) */}
+      <div className="rounded-md border border-white/[0.08] bg-[#101318] p-3 space-y-2.5">
+        <div className="text-xs font-semibold text-white">Typography &amp; Captions Lab (v2)</div>
+
+        <div className="grid grid-cols-2 gap-2 text-[11px]">
+          <label className="flex items-center gap-1.5 text-[#D1D5DB] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={Boolean(subtitles.karaokePillTracking)}
+              onChange={(e) => onChange({ ...subtitles, karaokePillTracking: e.target.checked })}
+            />
+            <span>Karaoke Pill Hop</span>
+          </label>
+          <label className="flex items-center gap-1.5 text-[#D1D5DB] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={Boolean(subtitles.showSafeMarginGrid)}
+              onChange={(e) => onChange({ ...subtitles, showSafeMarginGrid: e.target.checked })}
+            />
+            <span>Safe-Margin Grid</span>
+          </label>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2 text-[11px]">
+          <select
+            value={subtitles.cueAnimation || 'instant'}
+            onChange={(e) => onChange({ ...subtitles, cueAnimation: e.target.value as SubtitleSettings['cueAnimation'] })}
+            className="px-2 py-1 bg-[#0E1013] border border-white/[0.1] rounded text-[#E5E7EB]"
+          >
+            <option value="instant">Anim: Instant</option>
+            <option value="slide-up">Anim: Slide Up</option>
+            <option value="pop-bounce">Anim: Pop Bounce</option>
+            <option value="typewriter">Anim: Typewriter</option>
+          </select>
+          <select
+            value={subtitles.exportMode || 'burned-in'}
+            onChange={(e) => onChange({ ...subtitles, exportMode: e.target.value as SubtitleSettings['exportMode'] })}
+            className="px-2 py-1 bg-[#0E1013] border border-white/[0.1] rounded text-[#E5E7EB]"
+          >
+            <option value="burned-in">Export: Burned-In</option>
+            <option value="soft-track">Export: Textless + SRT</option>
+          </select>
+          <select
+            value={subtitles.textDirection || 'auto'}
+            onChange={(e) => onChange({ ...subtitles, textDirection: e.target.value as SubtitleSettings['textDirection'] })}
+            className="px-2 py-1 bg-[#0E1013] border border-white/[0.1] rounded text-[#E5E7EB]"
+          >
+            <option value="auto">Dir: Auto (LTR/RTL)</option>
+            <option value="ltr">Dir: Left-to-Right</option>
+            <option value="rtl">Dir: Right-to-Left (Urdu/Arabic)</option>
+          </select>
+          <select
+            value={subtitles.numberFormatStyle || 'indian'}
+            onChange={(e) => onChange({ ...subtitles, numberFormatStyle: e.target.value as SubtitleSettings['numberFormatStyle'] })}
+            className="px-2 py-1 bg-[#0E1013] border border-white/[0.1] rounded text-[#E5E7EB]"
+          >
+            <option value="indian">Numbers: ₹ Crore / Lakh</option>
+            <option value="international">Numbers: $M / $B</option>
+          </select>
+        </div>
+
+        <div className="space-y-1.5 text-[11px] text-[#9CA3AF]">
+          <div className="flex items-center gap-2">
+            <span className="w-24">Line Cap:</span>
+            <input
+              type="range"
+              min={18}
+              max={45}
+              value={subtitles.maxCharsPerLine ?? 32}
+              onChange={(e) => onChange({ ...subtitles, maxCharsPerLine: Number(e.target.value) })}
+              className="flex-1"
+            />
+            <span className="font-mono w-10 text-right">{subtitles.maxCharsPerLine ?? 32}ch</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="w-24">Outline Width:</span>
+            <input
+              type="range"
+              min={0}
+              max={8}
+              value={subtitles.outlineWidth ?? 3}
+              onChange={(e) => onChange({ ...subtitles, outlineWidth: Number(e.target.value) })}
+              className="flex-1"
+            />
+            <span className="font-mono w-10 text-right">{subtitles.outlineWidth ?? 3}px</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="w-24">Shadow Blur:</span>
+            <input
+              type="range"
+              min={0}
+              max={24}
+              value={subtitles.shadowBlur ?? 8}
+              onChange={(e) => onChange({ ...subtitles, shadowBlur: Number(e.target.value) })}
+              className="flex-1"
+            />
+            <span className="font-mono w-10 text-right">{subtitles.shadowBlur ?? 8}px</span>
+          </div>
+        </div>
+
+        {/* 40. Click-to-Seek Caption Transcript */}
+        {scenes.length > 0 && onSeekToTime && (
+          <div className="pt-1 border-t border-white/[0.06] space-y-1">
+            <div className="text-[10px] font-medium text-[#9CA3AF]">Click any word to seek playhead</div>
+            <div className="max-h-24 overflow-y-auto p-1.5 rounded bg-[#0E1013] border border-white/[0.06] flex flex-wrap gap-1">
+              {buildClickableTranscriptWords(scenes).slice(0, 80).map((item, idx) => (
+                <button
+                  key={`${item.sceneId}-${idx}`}
+                  type="button"
+                  onClick={() => onSeekToTime(item.globalTimeSec)}
+                  className="px-1 py-0.5 rounded text-[10px] text-[#D1D5DB] hover:bg-amber-500/25 hover:text-amber-200 transition-colors"
+                  title={`Jump to ${item.globalTimeSec.toFixed(2)}s`}
+                >
+                  {item.word}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

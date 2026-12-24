@@ -269,6 +269,17 @@ export interface SubtitleSettings {
   fontFamily?: SubtitleFontFamily; // curated Google Font family
   frostedGlass?: boolean; // optional blurred frosted-glass backdrop behind broadcast-box
   emojiPopups?: boolean; // optional vector emoji pop-ups above key words in 9:16 Shorts
+  karaokePillTracking?: boolean; // smoothly sliding rounded background pill on active word
+  showSafeMarginGrid?: boolean; // vertical/horizontal safe-margin overlay guides
+  outlineWidth?: number; // custom text stroke width (0..8)
+  shadowBlur?: number; // custom text shadow blur (0..24)
+  shadowOffsetY?: number; // custom text shadow vertical offset (0..10)
+  textDirection?: 'ltr' | 'rtl' | 'auto'; // RTL support for Urdu/Arabic
+  numberFormatStyle?: 'indian' | 'international'; // ₹10 Crore vs $12M formatting
+  keywordAutoBold?: string[]; // high-impact words rendered bold +12%
+  maxCharsPerLine?: number; // caption line-width character cap (18..45)
+  cueAnimation?: 'instant' | 'slide-up' | 'pop-bounce' | 'typewriter'; // cue entrance animation
+  exportMode?: 'burned-in' | 'soft-track'; // burned-in captions vs textless MP4 + SRT/ASS
 }
 
 export type AmbiencePreset = 'none' | 'stadium' | 'office' | 'rain';
