@@ -52,7 +52,13 @@ export type StoryMotionTemplate =
   | 'kinetic-beats'
   | 'versus-clash'
   | 'photo-collage-drift'
-  | 'spotlight-reveal';
+  | 'spotlight-reveal'
+  | 'newspaper-cutout'
+  | 'annotated-map'
+  | 'timeline-scrubber'
+  | 'social-post'
+  | 'share-split'
+  | 'split-screen';
 
 export type DioramaSetting =
   | 'cityscape'
@@ -99,7 +105,8 @@ export type SceneTransition =
   | 'zoom-cut'
   | 'whip-pan'
   | 'film-dissolve'
-  | 'wipe-reveal';
+  | 'wipe-reveal'
+  | 'glitch-rgb';
 
 export type StickmanAction =
   | 'explaining'
@@ -226,6 +233,17 @@ export interface SceneItem {
   speechRate?: number; // per-scene speaking speed multiplier (0.85..1.25, default 1.0)
   voiceNameOverride?: VoiceName; // optional second speaker voice for dialogue/quotes
   waveformPeaks?: number[]; // compact 24-bar audio waveform peaks for timeline card preview
+  isSponsorSlot?: boolean; // mid-roll sponsor/ad-read card
+  excludeFromChapters?: boolean; // skip this scene in YouTube chapter timestamps
+  focalPoint?: { x: number; y: number }; // 0..1 Ken Burns face/subject anchor
+  secondaryPhotoUrl?: string; // second image for Dual-Image Split-Screen
+  tickerText?: string; // optional scrolling stock/market ticker overlay
+  voiceGainDb?: number; // per-scene gain trim (-12..+6 dB)
+  voiceFadeInSec?: number; // per-scene fade-in (0..1.5s)
+  voiceFadeOutSec?: number; // per-scene fade-out (0..1.5s)
+  stereoPan?: number; // -1..+1 stereo pan (auto -0.25/+0.25 for dual stickman)
+  colorTag?: 'hook' | 'data' | 'story' | 'quote' | 'cta' | 'none'; // scene color label
+  locked?: boolean; // lock finalized scene against accidental bulk edits
   voiceTakes?: Array<{
     id: string;
     audioBase64: string;
@@ -245,10 +263,25 @@ export interface SubtitleSettings {
   uppercase: boolean;
   syncOffsetMs: number; // fine-tune audio/subtitle offset in ms (-400..+400)
   watermarkHandle?: string; // optional subtle corner @handle overlay
+  watermarkCorner?: 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
+  watermarkOpacity?: number; // 0.1 to 1.0
+  watermarkScale?: number; // 0.7 to 1.5
+  watermarkHideOnOutro?: boolean; // auto-hide during final 15s end-screen
   filmGrainVignette?: boolean; // toggle subtle 35mm grain & vignette over stock photos
   fontFamily?: SubtitleFontFamily; // curated Google Font family
   frostedGlass?: boolean; // optional blurred frosted-glass backdrop behind broadcast-box
   emojiPopups?: boolean; // optional vector emoji pop-ups above key words in 9:16 Shorts
+  karaokePillTracking?: boolean; // smoothly sliding rounded background pill on active word
+  showSafeMarginGrid?: boolean; // vertical/horizontal safe-margin overlay guides
+  outlineWidth?: number; // custom text stroke width (0..8)
+  shadowBlur?: number; // custom text shadow blur (0..24)
+  shadowOffsetY?: number; // custom text shadow vertical offset (0..10)
+  textDirection?: 'ltr' | 'rtl' | 'auto'; // RTL support for Urdu/Arabic
+  numberFormatStyle?: 'indian' | 'international'; // ₹10 Crore vs $12M formatting
+  keywordAutoBold?: string[]; // high-impact words rendered bold +12%
+  maxCharsPerLine?: number; // caption line-width character cap (18..45)
+  cueAnimation?: 'instant' | 'slide-up' | 'pop-bounce' | 'typewriter'; // cue entrance animation
+  exportMode?: 'burned-in' | 'soft-track'; // burned-in captions vs textless MP4 + SRT/ASS
 }
 
 export type AmbiencePreset = 'none' | 'stadium' | 'office' | 'rain';
@@ -272,6 +305,11 @@ export interface AudioSettings {
   ambiencePreset?: AmbiencePreset;
   silenceBetweenScenesMs?: number; // 0 to 400ms global breathing room between scenes
   voiceEqPreset?: VoiceEqPreset;
+  declickDeesser?: boolean; // gentle FFmpeg adeclick + deesser pass
+  silenceTrimDb?: number; // adjustable dead-air trim threshold (-55..-20 dB)
+  mobileSpeakerEq?: boolean; // live WebAudio high-pass preview simulating phone speakers
+  musicBpm?: number; // BPM for timeline beat-grid visualizer (default 110)
+  showBeatGrid?: boolean; // toggle BPM beat-grid ticks on timeline
 }
 
 export type NarratorAvatarPresetId = 'aarav' | 'meera' | 'devon' | 'illustrated' | 'custom';

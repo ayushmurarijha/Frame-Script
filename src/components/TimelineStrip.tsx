@@ -10,6 +10,7 @@ import {
   Trash2,
   User,
 } from 'lucide-react';
+import { computeZoomedCardWidthPx, isDroppedAudioFile, SCENE_COLOR_TAG_META, type SceneColorTag } from '../utils/timelineUxV2';
 import type { CameraMotion, SceneItem, SceneTransition, VisualType } from '../types/video';
 import { computeTimelineChapters } from '../utils/timelineEditorOps';
 
@@ -36,6 +37,11 @@ interface TimelineStripProps {
   ) => void;
   onSearchReplace?: (findText: string, replaceText: string) => number;
   onHoverScrubScene?: (sceneId: string, progress01: number) => void;
+  rippleDelete?: boolean;
+  onToggleRippleDelete?: () => void;
+  onToggleLockScene?: (sceneId: string) => void;
+  onChangeSceneColorTag?: (sceneId: string, tag: SceneColorTag) => void;
+  onDropSceneAudio?: (sceneId: string, file: File) => void;
 }
 
 function formatTotalRuntime(sec: number): string {
@@ -92,6 +98,11 @@ export function TimelineStrip({
   onBulkUpdateScenes,
   onSearchReplace,
   onHoverScrubScene,
+  rippleDelete = true,
+  onToggleRippleDelete,
+  onToggleLockScene,
+  onChangeSceneColorTag,
+  onDropSceneAudio,
 }: TimelineStripProps) {
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
   const [showWarningsOnly, setShowWarningsOnly] = useState(false);

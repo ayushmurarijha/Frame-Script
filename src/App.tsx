@@ -74,6 +74,25 @@ import {
   type SavedProjectSummary,
 } from './utils/timelineEditorOps';
 import { loadSavedOutroTemplate, saveOutroTemplate } from './utils/distributionTools';
+import { createSponsorSlotScene } from './utils/scriptResearchV2';
+import { buildAudioStemsManifest, computeVoiceSpeedMatch } from './utils/audioDesignV2';
+import {
+  deleteSceneWithRippleMode,
+  KEYBOARD_SHORTCUTS,
+  loadAutosaveSnapshots,
+  pushAutosaveSnapshot,
+  WORKSPACE_ACCENT_STORAGE_KEY,
+  WORKSPACE_ACCENT_THEMES,
+  type WorkspaceAccentId,
+} from './utils/timelineUxV2';
+import {
+  formatCanvasResolutionBadge,
+  getExportMilestoneAnnouncement,
+  HIGH_CONTRAST_STORAGE_KEY,
+  QUICK_START_TEMPLATES,
+  resetStudioLocalStorage,
+  STUDIO_CHANGELOG,
+} from './utils/polishAccessibilityV2';
 import type {
   AspectRatio,
   AudioSettings,
@@ -186,6 +205,61 @@ export default function App() {
   const redoStackRef = useRef<SceneItem[][]>([]);
   const [dashboardOpen, setDashboardOpen] = useState(false);
   const [isOffline, setIsOffline] = useState(() => (typeof navigator !== 'undefined' ? !navigator.onLine : false));
+  const [uiMode, setUiMode] = useState<'simple' | 'pro'>(() => {
+    try {
+      return localStorage.getItem('framescript_ui_mode') === 'simple' ? 'simple' : 'pro';
+    } catch {
+      return 'pro';
+    }
+  });
+  const [isRunningFullProduction, setIsRunningFullProduction] = useState(false);
+  const [rippleDelete, setRippleDelete] = useState(true);
+  const [shortcutsModalOpen, setShortcutsModalOpen] = useState(false);
+  const [miniPipOpen, setMiniPipOpen] = useState(false);
+  const [highContrast, setHighContrast] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(HIGH_CONTRAST_STORAGE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [changelogOpen, setChangelogOpen] = useState(false);
+  const [resetConfirmStep, setResetConfirmStep] = useState<0 | 1 | 2>(0);
+  const [actionToast, setActionToast] = useState<string | null>(null);
+  const [accentTheme, setAccentTheme] = useState<WorkspaceAccentId>(() => {
+    try {
+      const saved = localStorage.getItem(WORKSPACE_ACCENT_STORAGE_KEY) as WorkspaceAccentId | null;
+      return saved && saved in WORKSPACE_ACCENT_THEMES ? saved : 'orange';
+    } catch {
+      return 'orange';
+    }
+  });
+  // Press '?' anywhere outside inputs to toggle Keyboard Shortcut Cheat-Sheet
+  useEffect(() => {
+    const onQuestionKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === '?') {
+        e.preventDefault();
+        setShortcutsModalOpen((v) => !v);
+      } else if (e.key === 'Escape' && shortcutsModalOpen) {
+        setShortcutsModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onQuestionKey);
+    return () => window.removeEventListener('keydown', onQuestionKey);
+  }, [shortcutsModalOpen]);
+
+  // Apply custom workspace accent CSS variable
+  useEffect(() => {
+    document.documentElement.style.setProperty('--studio-accent', WORKSPACE_ACCENT_THEMES[accentTheme].hex);
+  }, [accentTheme]);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('high-contrast', highContrast);
+    try { localStorage.setItem(HIGH_CONTRAST_STORAGE_KEY, highContrast ? '1' : '0'); } catch {}
+  }, [highContrast]);
+
 
   useEffect(() => {
     const onOff = () => setIsOffline(true);
@@ -1921,6 +1995,92 @@ export default function App() {
           <button
             type="button"
             onClick={() => {
+              const next = uiMode === 'pro' ? 'simple' : 'pro';
+              setUiMode(next);
+              try { localStorage.setItem('framescript_ui_mode', next); } catch {}
+            }}
+            className={`px-2 py-1 rounded-md text-xs font-medium border transition-colors whitespace-nowrap ${
+              uiMode === 'pro'
+                ? 'text-amber-200 bg-amber-500/15 border-amber-500/35'
+                : 'text-[#D1D5DB] bg-white/[0.05] border-white/[0.08]'
+            }`}
+            title="Switch between Simple Mode (clean daily workspace) and Pro Mode (all 100 tools)"
+          >
+            {uiMode === 'pro' ? 'Pro Mode' : 'Simple Mode'}
+          </button>
+          <select
+            value={accentTheme}
+            onChange={(e) => {
+              const next = e.target.value as WorkspaceAccentId;
+              setAccentTheme(next);
+              try { localStorage.setItem(WORKSPACE_ACCENT_STORAGE_KEY, next); } catch {}
+            }}
+            className="hidden md:block px-1.5 py-1 rounded-md text-[11px] bg-[#151920] border border-white/[0.08] text-[#D1D5DB]"
+            title="Workspace Theme Accent"
+          >
+            <option value="orange">Accent: Orange</option>
+            <option value="blue">Accent: Blue</option>
+            <option value="emerald">Accent: Emerald</option>
+            <option value="violet">Accent: Violet</option>
+          </select>
+          <button
+            type="button"
+            onClick={() => setMiniPipOpen((v) => !v)}
+            className={`px-2 py-1 rounded-md text-xs border transition-colors whitespace-nowrap ${
+              miniPipOpen ? 'bg-sky-500/20 border-sky-500/40 text-sky-200' : 'bg-white/[0.05] border-white/[0.08] text-[#D1D5DB]'
+            }`}
+            title="Toggle Floating Mini-Preview Picture-in-Picture"
+          >
+            PiP
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const snaps = pushAutosaveSnapshot({ title: title || 'Untitled', sceneCount: scenes.length, script, scenes });
+              addDebugLog('Autosave', `Saved checkpoint #${snaps.length} (${scenes.length} scenes).`, 'success');
+            }}
+            className="px-2 py-1 rounded-md text-xs bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[#D1D5DB] whitespace-nowrap"
+            title={`Save autosave checkpoint (${loadAutosaveSnapshots().length}/10 stored)`}
+          >
+            Snapshot
+          </button>
+          <button
+            type="button"
+            onClick={() => setShortcutsModalOpen(true)}
+            className="px-2 py-1 rounded-md text-xs font-mono bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[#D1D5DB]"
+            title="Keyboard Shortcuts (?)"
+          >
+            ?
+          </button>
+          <span
+            className="hidden lg:inline-block px-2 py-1 rounded-md text-[10px] font-mono bg-white/[0.04] border border-white/[0.08] text-sky-300"
+            title="Live Canvas Output Resolution"
+          >
+            {formatCanvasResolutionBadge(aspectRatio, exportResolution)}
+          </span>
+          <button
+            type="button"
+            onClick={() => setHighContrast((v) => !v)}
+            className={`px-2 py-1 rounded-md text-[11px] border transition-colors whitespace-nowrap ${
+              highContrast
+                ? 'bg-white text-black border-white font-semibold'
+                : 'bg-white/[0.05] border-white/[0.08] text-[#D1D5DB]'
+            }`}
+            title="Toggle High-Contrast Accessibility Theme"
+          >
+            HC
+          </button>
+          <button
+            type="button"
+            onClick={() => setChangelogOpen(true)}
+            className="px-2 py-1 rounded-md text-[11px] font-mono bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-200 whitespace-nowrap"
+            title="View Release Notes & Changelog (v1 → v31)"
+          >
+            v31
+          </button>
+          <button
+            type="button"
+            onClick={() => {
               setRecentProjects(loadRecentProjects());
               setDashboardOpen(true);
             }}
@@ -2115,6 +2275,30 @@ export default function App() {
               }}
               onChangeMusicMood={(musicMood) => setAudio((prev) => ({ ...prev, musicMood }))}
               onChangeNarrator={setNarrator}
+              uiMode={uiMode}
+              onInsertSponsorSlot={(brand, dur) => {
+                const slot = createSponsorSlotScene(brand, dur, makeSceneId);
+                setScenes((prev) => {
+                  const mid = Math.max(1, Math.floor(prev.length / 2));
+                  return [...prev.slice(0, mid), slot, ...prev.slice(mid)];
+                });
+                setSelectedSceneId(slot.id);
+                addDebugLog('Sponsor', `Inserted ${dur}s mid-roll sponsor slot for "${brand}".`, 'success');
+              }}
+              isRunningFullProduction={isRunningFullProduction}
+              onRunFullProduction={async () => {
+                if (isRunningFullProduction || !script.trim()) return;
+                setIsRunningFullProduction(true);
+                try {
+                  addDebugLog('Pipeline', '1-Click Full Production started: generating storyboard...', 'info');
+                  await handleGenerateVideo();
+                  addDebugLog('Pipeline', 'Storyboard ready — generating missing voiceovers...', 'info');
+                  await handleGenerateMissingVoices();
+                  addDebugLog('Pipeline', '1-Click Full Production complete!', 'success');
+                } finally {
+                  setIsRunningFullProduction(false);
+                }
+              }}
               onGenerate={() => void handleGenerateVideo()}
               onCancelGeneration={handleCancelGeneration}
               onLog={addDebugLog}
@@ -2254,6 +2438,24 @@ export default function App() {
               onUploadCustomAvatar={handleUploadCustomAvatar}
               onRegenerateAllVoices={() => void handleRegenerateAllVoices()}
               onGenerateMissingVoices={() => void handleGenerateMissingVoices()}
+              onSpeedMatchAll={() => {
+                const matched = computeVoiceSpeedMatch(scenes, 148);
+                const rateMap = new Map(matched.map((m) => [m.id, m.recommendedRate]));
+                setScenes((prev) =>
+                  prev.map((sc) => ({ ...sc, speechRate: rateMap.get(sc.id) ?? sc.speechRate })),
+                );
+                addDebugLog('Audio', `Normalized speaking rate across ${matched.length} scene(s) to ~148 WPM.`, 'success');
+              }}
+              onExportStemsManifest={() => {
+                const manifest = buildAudioStemsManifest(title || 'FrameScript', scenes);
+                const blob = new Blob([JSON.stringify(manifest, null, 2)], { type: 'application/json' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `${(title || 'framescript').toLowerCase().replace(/[^a-z0-9]+/g, '-')}-stems.json`;
+                a.click();
+                URL.revokeObjectURL(url);
+              }}
               pacingIssueCount={pacingIssueCount}
               onSplitLongScenes={() => void handleSplitLongScenes()}
               onCancelGeneration={handleCancelGeneration}
@@ -2605,6 +2807,188 @@ export default function App() {
                 ))}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* 44. Keyboard Shortcut Cheat-Sheet Modal (?) */}
+      {shortcutsModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
+          onClick={() => setShortcutsModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-xl bg-[#151920] border border-white/[0.12] p-5 space-y-3 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-white">Keyboard Shortcuts</h2>
+              <button
+                type="button"
+                onClick={() => setShortcutsModalOpen(false)}
+                className="text-xs text-[#9CA3AF] hover:text-white"
+              >
+                Close (Esc)
+              </button>
+            </div>
+            <div className="divide-y divide-white/[0.06]">
+              {KEYBOARD_SHORTCUTS.map((sc) => (
+                <div key={sc.keys} className="py-2 flex items-center justify-between text-xs">
+                  <span className="text-[#D1D5DB]">{sc.action}</span>
+                  <kbd className="px-2 py-0.5 rounded bg-[#0E1013] border border-white/[0.12] font-mono text-[11px] text-amber-300">
+                    {sc.keys}
+                  </kbd>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 47. Floating Mini-Preview Picture-in-Picture */}
+      {miniPipOpen && selectedScene && (
+        <div className="fixed bottom-5 right-5 z-40 w-64 rounded-lg bg-[#11141B]/95 border border-white/[0.14] shadow-2xl p-2.5 space-y-1.5 backdrop-blur">
+          <div className="flex items-center justify-between text-[10px] text-[#9CA3AF]">
+            <span className="font-semibold text-white truncate">Mini Preview · {selectedScene.photoCaption || 'Scene'}</span>
+            <button type="button" onClick={() => setMiniPipOpen(false)} className="hover:text-white">
+              ✕
+            </button>
+          </div>
+          <div className="text-[11px] text-[#E5E7EB] line-clamp-3 leading-snug">
+            {selectedScene.narration || '(No narration)'}
+          </div>
+          <div className="flex items-center justify-between text-[10px] font-mono text-amber-300">
+            <span>{currentTime.toFixed(1)}s</span>
+            <button
+              type="button"
+              onClick={() => (isPlaying ? stopPlayback() : startPlaybackFrom(currentTime))}
+              className="px-2 py-0.5 rounded bg-white/[0.08] hover:bg-white/[0.15] text-white"
+            >
+              {isPlaying ? 'Pause' : 'Play'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 98. Screen-Reader Live Region for Export Progress */}
+      <div className="sr-only" aria-live="polite" aria-atomic="true">
+        {isExporting ? getExportMilestoneAnnouncement(exportProgress, false) || '' : ''}
+      </div>
+
+      {/* 95. Undo/Redo Action Toast */}
+      {actionToast && (
+        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-3.5 py-2 rounded-lg bg-[#151920] border border-white/[0.15] text-xs text-white shadow-xl fs-panel-animate">
+          {actionToast}
+        </div>
+      )}
+
+      {/* 100. Built-In Release Notes / Changelog Modal + 97 Quick-Start + 99 Two-Step Reset */}
+      {changelogOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+          onClick={() => {
+            setChangelogOpen(false);
+            setResetConfirmStep(0);
+          }}
+        >
+          <div
+            className="w-full max-w-lg max-h-[82vh] overflow-y-auto rounded-xl bg-[#151920] border border-white/[0.12] p-5 space-y-4 shadow-2xl fs-panel-animate"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-white">FrameScript Studio · Release Notes (v31)</h2>
+              <button
+                type="button"
+                onClick={() => {
+                  setChangelogOpen(false);
+                  setResetConfirmStep(0);
+                }}
+                className="text-xs text-[#9CA3AF] hover:text-white"
+              >
+                Close
+              </button>
+            </div>
+
+            {/* 97. Interactive Quick-Start Templates */}
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-medium text-[#9CA3AF]">Quick-Start Starter Templates</div>
+              <div className="grid grid-cols-3 gap-2">
+                {QUICK_START_TEMPLATES.map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    onClick={() => {
+                      setTitle(tpl.title);
+                      setScript(tpl.script);
+                      setAspectRatio(tpl.aspectRatio);
+                      setChangelogOpen(false);
+                      setActionToast(`Loaded template: ${tpl.label}`);
+                      setTimeout(() => setActionToast(null), 2200);
+                    }}
+                    className="p-2 rounded-lg bg-[#0E1013] hover:bg-white/[0.08] border border-white/[0.08] text-left space-y-0.5"
+                  >
+                    <div className="text-[10px] font-mono text-amber-300">{tpl.badge}</div>
+                    <div className="text-[11px] font-semibold text-white leading-tight">{tpl.label}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Changelog list */}
+            <div className="space-y-2.5">
+              {STUDIO_CHANGELOG.map((rel) => (
+                <div key={rel.version} className="p-3 rounded-lg bg-[#0E1013] border border-white/[0.06] space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-white">{rel.title}</span>
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-mono text-[10px]">
+                      {rel.version}
+                    </span>
+                  </div>
+                  <ul className="list-disc list-inside text-[11px] text-[#CBD5E1] space-y-0.5">
+                    {rel.highlights.map((h) => (
+                      <li key={h}>{h}</li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </div>
+
+            {/* 99. Two-Step Global Reset-to-Defaults Safeguard */}
+            <div className="pt-2 border-t border-white/[0.08] flex items-center justify-between gap-2">
+              <span className="text-[11px] text-[#9CA3AF]">Reset local presets &amp; cached settings</span>
+              {resetConfirmStep === 0 ? (
+                <button
+                  type="button"
+                  onClick={() => setResetConfirmStep(1)}
+                  className="px-2.5 py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-[11px] text-rose-200"
+                >
+                  Reset to Defaults...
+                </button>
+              ) : (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setResetConfirmStep(0)}
+                    className="px-2 py-1 rounded bg-white/[0.08] text-[11px] text-white"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const count = resetStudioLocalStorage();
+                      setResetConfirmStep(0);
+                      setChangelogOpen(false);
+                      setActionToast(`Cleared ${count} saved setting(s).`);
+                      setTimeout(() => setActionToast(null), 2500);
+                    }}
+                    className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 text-[11px] font-semibold text-white"
+                  >
+                    Confirm Reset
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}

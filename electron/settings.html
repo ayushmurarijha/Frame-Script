@@ -5,48 +5,68 @@
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
     <title>Settings</title>
     <style>
-      body { margin: 0; padding: 28px; background: #0e1013; color: #f1f3f5; font: 14px/1.5 -apple-system, "Segoe UI", system-ui, sans-serif; }
-      h1 { font-size: 18px; margin: 0 0 6px; }
-      p { color: #8b93a1; margin: 0 0 18px; }
-      label { display: block; font-weight: 600; margin-bottom: 6px; }
-      input { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px; border: 1px solid #2a2f38; background: #151920; color: inherit; font: inherit; }
+      body { margin: 0; padding: 24px; background: #0e1013; color: #f1f3f5; font: 13px/1.5 -apple-system, "Segoe UI", system-ui, sans-serif; }
+      h1 { font-size: 16px; margin: 0 0 4px; }
+      h2 { font-size: 14px; margin: 18px 0 4px; padding-top: 14px; border-top: 1px solid #22262e; }
+      p { color: #8b93a1; margin: 0 0 12px; font-size: 12px; }
+      label { display: block; font-weight: 600; margin: 10px 0 4px; font-size: 12px; }
+      input { width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 7px; border: 1px solid #2a2f38; background: #151920; color: inherit; font: inherit; }
       input:focus { outline: 2px solid #e85d2a; border-color: transparent; }
-      .row { display: flex; gap: 10px; margin-top: 20px; justify-content: flex-end; }
-      button { padding: 9px 16px; border-radius: 8px; border: 1px solid #2a2f38; background: #151920; color: inherit; font: inherit; cursor: pointer; }
+      .row { display: flex; gap: 10px; margin-top: 18px; justify-content: flex-end; }
+      button { padding: 8px 14px; border-radius: 7px; border: 1px solid #2a2f38; background: #151920; color: inherit; font: inherit; cursor: pointer; }
       button.primary { background: #e85d2a; border-color: #e85d2a; color: #fff; font-weight: 600; }
       button:disabled { opacity: 0.6; cursor: default; }
-      small { display: block; margin-top: 8px; color: #8b93a1; }
-      #status { color: #f0a58a; min-height: 20px; margin-top: 10px; }
+      small { display: block; margin-top: 6px; color: #8b93a1; font-size: 11px; }
+      #status { color: #f0a58a; min-height: 18px; margin-top: 8px; font-size: 12px; }
     </style>
   </head>
   <body>
-    <h1>Gemini API key</h1>
+    <h1>Gemini API Key</h1>
     <p>Needed for storyboards, voiceover and AI art. Get a free key at aistudio.google.com/apikey.</p>
-    <label for="key">API key</label>
-    <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your key" />
-    <small id="hint">The key is stored encrypted on this computer and is never shown again.</small>
+    <label for="key">Gemini API Key</label>
+    <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your Gemini API key" />
+
+    <h2>Google Drive (Desktop OAuth — Optional)</h2>
+    <p>Create a <strong>Desktop app</strong> OAuth Client ID in Google Cloud Console (enable Google Drive API) to upload MP4s via your system browser.</p>
+    <label for="driveClientId">Google Desktop Client ID</label>
+    <input id="driveClientId" type="text" autocomplete="off" spellcheck="false" placeholder="xxxxx.apps.googleusercontent.com" />
+    <label for="driveClientSecret">Google Client Secret (if required by your OAuth client)</label>
+    <input id="driveClientSecret" type="password" autocomplete="off" spellcheck="false" placeholder="Optional client secret" />
+
+    <small>Keys are stored encrypted on this computer using the OS keychain.</small>
     <div id="status" role="status"></div>
     <div class="row">
       <button id="cancel" type="button">Close</button>
-      <button id="save" class="primary" type="button">Save and restart</button>
+      <button id="save" class="primary" type="button">Save &amp; Restart</button>
     </div>
     <script>
-      const input = document.getElementById('key');
+      const keyInput = document.getElementById('key');
+      const driveIdInput = document.getElementById('driveClientId');
+      const driveSecretInput = document.getElementById('driveClientSecret');
       const save = document.getElementById('save');
       const status = document.getElementById('status');
-      window.studioSettings.get().then(({ hasKey }) => {
-        if (hasKey) input.placeholder = 'A key is saved. Paste a new one to replace it.';
+
+      window.studioSettings.get().then((info) => {
+        if (info?.hasKey) keyInput.placeholder = 'A Gemini key is saved. Leave blank to keep it.';
+        if (info?.driveClientId) driveIdInput.value = info.driveClientId;
+        if (info?.hasDriveSecret) driveSecretInput.placeholder = 'A client secret is saved. Leave blank to keep it.';
       });
+
       document.getElementById('cancel').addEventListener('click', () => window.close());
       save.addEventListener('click', async () => {
-        const value = input.value.trim();
-        if (!value) { status.textContent = 'Please paste your API key first.'; return; }
         save.disabled = true;
         status.textContent = 'Saving…';
-        try { await window.studioSettings.save(value); }
-        catch (e) { status.textContent = 'Could not save. Please try again.'; save.disabled = false; }
+        try {
+          await window.studioSettings.save({
+            geminiKey: keyInput.value.trim(),
+            driveClientId: driveIdInput.value.trim(),
+            driveClientSecret: driveSecretInput.value.trim(),
+          });
+        } catch (e) {
+          status.textContent = 'Could not save. Please try again.';
+          save.disabled = false;
+        }
       });
-      input.addEventListener('keydown', (e) => { if (e.key === 'Enter') save.click(); });
     </script>
   </body>
 </html>

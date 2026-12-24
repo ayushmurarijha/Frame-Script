@@ -8,7 +8,10 @@
  */
 const { app, BrowserWindow, Menu, dialog, ipcMain, safeStorage, shell } = require('electron');
 const { fork } = require('node:child_process');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
 const net = require('node:net');
 const path = require('node:path');
 
@@ -46,16 +49,57 @@ function loadApiKey() {
   return cfg.plainKey || process.env.GEMINI_API_KEY || '';
 }
 
-function saveApiKey(key) {
-  const trimmed = String(key || '').trim();
-  if (!trimmed) {
-    writeConfig({});
+function encryptVal(val) {
+  if (safeStorage.isEncryptionAvailable()) {
+    return { enc: safeStorage.encryptString(val).toString('base64') };
+  }
+  return { plain: val };
+}
+
+function decryptVal(encVal, plainVal) {
+  try {
+    if (encVal && safeStorage.isEncryptionAvailable()) {
+      return safeStorage.decryptString(Buffer.from(encVal, 'base64'));
+    }
+  } catch { /* fall through */ }
+  return plainVal || '';
+}
+
+function loadDriveCreds() {
+  const cfg = readConfig();
+  return {
+    clientId: (cfg.driveClientId || process.env.GOOGLE_DESKTOP_CLIENT_ID || '').trim(),
+    clientSecret: decryptVal(cfg.encryptedDriveSecret, cfg.plainDriveSecret || process.env.GOOGLE_DESKTOP_CLIENT_SECRET || '').trim(),
+  };
+}
+
+function saveApiKey(payload) {
+  const cfg = readConfig();
+  if (typeof payload === 'string') {
+    const trimmed = payload.trim();
+    if (trimmed) {
+      const e = encryptVal(trimmed);
+      cfg.encryptedKey = e.enc;
+      cfg.plainKey = e.plain;
+    }
+    writeConfig(cfg);
     return;
   }
-  if (safeStorage.isEncryptionAvailable()) {
-    writeConfig({ encryptedKey: safeStorage.encryptString(trimmed).toString('base64') });
-  } else {
-    writeConfig({ plainKey: trimmed });
+  if (payload && typeof payload === 'object') {
+    if (payload.geminiKey) {
+      const e = encryptVal(String(payload.geminiKey).trim());
+      cfg.encryptedKey = e.enc;
+      cfg.plainKey = e.plain;
+    }
+    if (typeof payload.driveClientId === 'string') {
+      cfg.driveClientId = payload.driveClientId.trim();
+    }
+    if (payload.driveClientSecret) {
+      const e = encryptVal(String(payload.driveClientSecret).trim());
+      cfg.encryptedDriveSecret = e.enc;
+      cfg.plainDriveSecret = e.plain;
+    }
+    writeConfig(cfg);
   }
 }
 
@@ -205,7 +249,14 @@ function openSettings() {
   });
 }
 
-ipcMain.handle('settings:get', () => ({ hasKey: Boolean(loadApiKey()) }));
+ipcMain.handle('settings:get', () => {
+  const drive = loadDriveCreds();
+  return {
+    hasKey: Boolean(loadApiKey()),
+    driveClientId: drive.clientId,
+    hasDriveSecret: Boolean(drive.clientSecret),
+  };
+});
 ipcMain.handle('settings:save', async (_event, key) => {
   saveApiKey(key);
   await restartServer();
@@ -299,4 +350,175 @@ ipcMain.handle('dialog:openProject', async () => {
   });
   if (canceled || !filePaths?.[0]) return { canceled: true };
   return { canceled: false, content: fs.readFileSync(filePaths[0], 'utf-8'), filePath: filePaths[0] };
+});
+
+
+// ---------- Google Drive Desktop Loopback OAuth (RFC 8252 + PKCE) ----------
+function base64Url(buf) {
+  return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function findLocalGoogleDriveDir() {
+  try {
+    const cloudDir = path.join(os.homedir(), 'Library', 'CloudStorage');
+    if (fs.existsSync(cloudDir)) {
+      const match = fs.readdirSync(cloudDir).find((d) => d.startsWith('GoogleDrive-'));
+      if (match) {
+        const myDrive = path.join(cloudDir, match, 'My Drive');
+        return fs.existsSync(myDrive) ? myDrive : path.join(cloudDir, match);
+      }
+    }
+  } catch { /* ignore */ }
+  return app.getPath('downloads');
+}
+
+ipcMain.handle('drive:config', () => {
+  const { clientId } = loadDriveCreds();
+  return { configured: clientId.length > 10 };
+});
+
+ipcMain.handle('drive:signIn', async () => {
+  const { clientId, clientSecret } = loadDriveCreds();
+  if (!clientId) {
+    throw new Error('Add your Google Desktop Client ID in FrameScript Studio → Settings first.');
+  }
+
+  const codeVerifier = base64Url(crypto.randomBytes(32));
+  const codeChallenge = base64Url(crypto.createHash('sha256').update(codeVerifier).digest());
+  const state = base64Url(crypto.randomBytes(16));
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      try { srv.close(); } catch { /* ignore */ }
+      if (err) reject(err);
+      else resolve(val);
+    };
+
+    const srv = http.createServer(async (req, res) => {
+      try {
+        const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
+        if (urlObj.pathname !== '/oauth/callback') {
+          res.writeHead(404);
+          res.end('Not found');
+          return;
+        }
+        const errParam = urlObj.searchParams.get('error');
+        const code = urlObj.searchParams.get('code');
+        const returnedState = urlObj.searchParams.get('state');
+        if (errParam || !code || returnedState !== state) {
+          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end('<h2>Google Drive sign-in was cancelled.</h2><p>You can close this tab and return to FrameScript Studio.</p>');
+          finish(new Error(errParam || 'Google Drive sign-in was cancelled.'));
+          return;
+        }
+
+        const redirectUri = `http://127.0.0.1:${srv.address().port}/oauth/callback`;
+        const body = new URLSearchParams({
+          client_id: clientId,
+          code,
+          code_verifier: codeVerifier,
+          grant_type: 'authorization_code',
+          redirect_uri: redirectUri,
+        });
+        if (clientSecret) body.set('client_secret', clientSecret);
+
+        const tokenResp = await fetch('https://oauth2.googleapis.com/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: body.toString(),
+        });
+        const tokenData = await tokenResp.json();
+        if (!tokenResp.ok || !tokenData.access_token) {
+          res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end('<h2>Could not complete Google Drive sign-in.</h2><p>Check your Desktop Client ID/Secret in Settings.</p>');
+          finish(new Error(tokenData.error_description || tokenData.error || 'Token exchange failed.'));
+          return;
+        }
+
+        let email = null;
+        let displayName = null;
+        try {
+          const uResp = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+            headers: { Authorization: `Bearer ${tokenData.access_token}` },
+          });
+          if (uResp.ok) {
+            const u = await uResp.json();
+            email = u.email || null;
+            displayName = u.name || null;
+          }
+        } catch { /* non-fatal */ }
+
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end('<h2>Connected to Google Drive!</h2><p>You can close this tab and return to FrameScript Studio.</p>');
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.focus();
+        finish(null, { accessToken: tokenData.access_token, email, displayName });
+      } catch (e) {
+        finish(e);
+      }
+    });
+
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      const redirectUri = `http://127.0.0.1:${port}/oauth/callback`;
+      const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+      authUrl.searchParams.set('client_id', clientId);
+      authUrl.searchParams.set('redirect_uri', redirectUri);
+      authUrl.searchParams.set('response_type', 'code');
+      authUrl.searchParams.set('scope', 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.email');
+      authUrl.searchParams.set('code_challenge', codeChallenge);
+      authUrl.searchParams.set('code_challenge_method', 'S256');
+      authUrl.searchParams.set('state', state);
+      authUrl.searchParams.set('prompt', 'consent');
+      shell.openExternal(authUrl.toString());
+    });
+
+    setTimeout(() => finish(new Error('Google Drive sign-in timed out. Please try again.')), 180_000);
+  });
+});
+
+ipcMain.handle('dialog:saveMp4', async (_ev, { defaultName, bytes }) => {
+  const defaultDir = findLocalGoogleDriveDir();
+  const { canceled, filePath } = await dialog.showSaveDialog({
+    defaultPath: path.join(defaultDir, defaultName || 'framescript-video.mp4'),
+    filters: [{ name: 'MP4 Video', extensions: ['mp4'] }],
+  });
+  if (canceled || !filePath) return { canceled: true };
+  fs.writeFileSync(filePath, Buffer.from(bytes));
+  shell.showItemInFolder(filePath);
+  return { canceled: false, filePath };
+});
+
+
+// ---------- v29 Desktop Integration (Dock Progress, Drag-Out MP4 & Strict IPC Guard) ----------
+function isSafeFilename(name) {
+  return typeof name === 'string' && name.length > 0 && name.length <= 180 && !/[\\/\0]/.test(name) && !name.includes('..');
+}
+
+ipcMain.on('render:progress', (_ev, payload) => {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const p = Number(payload?.progress01);
+  if (!Number.isFinite(p) || p < 0 || p >= 1) {
+    mainWindow.setProgressBar(-1);
+    if (process.platform === 'darwin' && app.dock) app.dock.setBadge('');
+  } else {
+    mainWindow.setProgressBar(Math.max(0, Math.min(1, p)));
+    if (process.platform === 'darwin' && app.dock) {
+      app.dock.setBadge(`${Math.round(p * 100)}%`);
+    }
+  }
+});
+
+ipcMain.on('render:dragMp4', (ev, payload) => {
+  const filePath = typeof payload?.filePath === 'string' ? payload.filePath : '';
+  if (!filePath || !filePath.endsWith('.mp4') || !fs.existsSync(filePath)) return;
+  const iconPath = path.join(app.getAppPath(), 'build', 'icon.png');
+  try {
+    ev.sender.startDrag({
+      file: filePath,
+      icon: fs.existsSync(iconPath) ? iconPath : undefined,
+    });
+  } catch { /* ignore drag error */ }
 });

@@ -43,6 +43,8 @@ interface AudioPanelProps {
   onClearCustomMusic: () => void;
   onExportAudioOnly?: () => Promise<LoudnessMetrics | null>;
   onSelectLocalMusicUrl?: (name: string, url: string) => void;
+  onSpeedMatchAll?: () => void;
+  onExportStemsManifest?: () => void;
 }
 
 export function AudioPanel({
@@ -70,6 +72,8 @@ export function AudioPanel({
   onClearCustomMusic,
   onExportAudioOnly,
   onSelectLocalMusicUrl,
+  onSpeedMatchAll,
+  onExportStemsManifest,
 }: AudioPanelProps) {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const voiceFileRef = useRef<HTMLInputElement | null>(null);
@@ -1083,6 +1087,81 @@ export function AudioPanel({
               </button>
             </div>
           ))}
+        </div>
+      </div>
+      {/* Sound Design Lab v2 (De-Clicker, Silence Trim, Mobile EQ, Beat Grid & Stems) */}
+      <div className="rounded-md border border-white/[0.08] bg-[#101318] p-3 space-y-2.5">
+        <div className="text-xs font-semibold text-white">Sound Design Lab (v2)</div>
+        <div className="grid grid-cols-2 gap-2 text-[11px]">
+          <label className="flex items-center gap-1.5 text-[#D1D5DB] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={Boolean(audio.declickDeesser)}
+              onChange={(e) => onChangeAudio({ ...audio, declickDeesser: e.target.checked })}
+            />
+            <span>De-Click &amp; De-Ess</span>
+          </label>
+          <label className="flex items-center gap-1.5 text-[#D1D5DB] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={Boolean(audio.mobileSpeakerEq)}
+              onChange={(e) => onChangeAudio({ ...audio, mobileSpeakerEq: e.target.checked })}
+            />
+            <span>Phone Speaker EQ</span>
+          </label>
+          <label className="flex items-center gap-1.5 text-[#D1D5DB] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={Boolean(audio.showBeatGrid)}
+              onChange={(e) => onChangeAudio({ ...audio, showBeatGrid: e.target.checked })}
+            />
+            <span>BPM Beat-Grid</span>
+          </label>
+          <div className="flex items-center gap-1.5 text-[#9CA3AF]">
+            <span>BPM:</span>
+            <input
+              type="number"
+              min={60}
+              max={180}
+              value={audio.musicBpm ?? 110}
+              onChange={(e) => onChangeAudio({ ...audio, musicBpm: Number(e.target.value) || 110 })}
+              className="w-14 px-1.5 py-0.5 rounded bg-[#0E1013] border border-white/[0.1] text-white font-mono text-[10px]"
+            />
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 text-[11px] text-[#9CA3AF]">
+          <span className="whitespace-nowrap">Silence Trim:</span>
+          <input
+            type="range"
+            min={-55}
+            max={-20}
+            value={audio.silenceTrimDb ?? -38}
+            onChange={(e) => onChangeAudio({ ...audio, silenceTrimDb: Number(e.target.value) })}
+            className="flex-1"
+          />
+          <span className="font-mono w-11 text-right">{audio.silenceTrimDb ?? -38} dB</span>
+        </div>
+
+        <div className="flex items-center gap-2 pt-1">
+          {onExportStemsManifest && (
+            <button
+              type="button"
+              onClick={onExportStemsManifest}
+              className="flex-1 px-2 py-1.5 rounded bg-white/[0.07] hover:bg-white/[0.14] text-white text-[10px] font-medium"
+            >
+              Export Stems Manifest
+            </button>
+          )}
+          {onSpeedMatchAll && (
+            <button
+              type="button"
+              onClick={onSpeedMatchAll}
+              className="flex-1 px-2 py-1.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 text-[10px] font-medium"
+            >
+              1-Click Speed Match
+            </button>
+          )}
         </div>
       </div>
     </div>

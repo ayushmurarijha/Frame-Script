@@ -1,3 +1,11 @@
+import {
+  computeSceneTypeDistribution,
+  estimateProductionQuota,
+  formatEpisodeBadge,
+  isWeeklyBackupDue,
+  LAST_BACKUP_TIMESTAMP_KEY,
+  mapDropOffMarkersToScenes,
+} from '../utils/creatorAnalyticsV2';
 import { useMemo, useState } from 'react';
 import {
   analyzeTitleCtr,
@@ -12,6 +20,14 @@ import type { SceneItem, VisualStylePresetId, YouTubeKitResult } from '../types/
 import { parseJsonResponse } from '../utils/apiClient';
 import { ThumbnailFramePicker } from './ThumbnailFramePicker';
 import { buildSourcesBlock, findUnsourcedNumbers, withSourcesBlock } from '../utils/sourceList';
+import {
+  convertScriptToNewsletterMarkdown,
+  DEFAULT_DESCRIPTION_TEMPLATE,
+  LAUNCH_DAY_CHECKLIST,
+  renderDescriptionTemplate,
+  validateAndPruneSeoTags,
+  validateYouTubeChapters,
+} from '../utils/distributionV2';
 
 interface YouTubeKitPanelProps {
   title: string;
@@ -47,6 +63,32 @@ export function YouTubeKitPanel({
   const [isGenerating, setIsGenerating] = useState(false);
   const [isGeneratingThumb, setIsGeneratingThumb] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [distV2Open, setDistV2Open] = useState(false);
+  const [checkedLaunchIds, setCheckedLaunchIds] = useState<Record<string, boolean>>({});
+  const [descTemplate, setDescTemplate] = useState(DEFAULT_DESCRIPTION_TEMPLATE);
+  const [newsletterCopied, setNewsletterCopied] = useState(false);
+  const [analyticsV2Open, setAnalyticsV2Open] = useState(false);
+  const [dropOffInput, setDropOffInput] = useState('');
+  const [episodeNum, setEpisodeNum] = useState(1);
+
+  const pacingDist = useMemo(() => computeSceneTypeDistribution(scenes), [scenes]);
+  const quotaEst = useMemo(() => estimateProductionQuota(script), [script]);
+  const dropMarkers = useMemo(() => mapDropOffMarkersToScenes(dropOffInput, scenes), [dropOffInput, scenes]);
+  const backupDue = useMemo(() => {
+    try {
+      return isWeeklyBackupDue(localStorage.getItem(LAST_BACKUP_TIMESTAMP_KEY));
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const chapterCheck = useMemo(() => {
+    const raw = (youtubeKit?.chapters || []).map((c) => `${c.timestamp} ${c.label}`).join('\n');
+    return validateYouTubeChapters(raw);
+  }, [youtubeKit]);
+
+  const seoTagStats = useMemo(() => validateAndPruneSeoTags(youtubeKit?.tags || []), [youtubeKit]);
+
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const sourcesBlock = buildSourcesBlock(scenes);
   const unsourced = findUnsourcedNumbers(scenes);
@@ -551,6 +593,199 @@ ${s.body}`).join("\n\n"),
           </div>
           <div className="text-[10px] text-[#9CA3AF] line-clamp-3">{socialPack.xThread[0]}</div>
         </div>
+      </div>
+      {/* Distribution & Launch Lab (v2: Items 61-70) */}
+      <div className="rounded-md border border-white/[0.08] bg-[#101318] p-3 space-y-2.5">
+        <button
+          type="button"
+          onClick={() => setDistV2Open((v) => !v)}
+          className="w-full flex items-center justify-between text-xs font-semibold text-white"
+        >
+          <span>Distribution &amp; Launch Lab (v2)</span>
+          <span className="text-[10px] font-mono text-amber-300">
+            Tags {seoTagStats.totalChars}/500 · {chapterCheck.valid ? 'Chapters OK' : `${chapterCheck.issues.length} issue(s)`} · {distV2Open ? 'Hide' : 'Open'}
+          </span>
+        </button>
+
+        {distV2Open && (
+          <div className="space-y-3 pt-2 border-t border-white/[0.06] text-[11px]">
+            {/* 62. Live YouTube Feed Mockup */}
+            <div className="p-2 rounded bg-[#0E1013] border border-white/[0.06] space-y-1.5">
+              <div className="text-[10px] font-medium text-[#9CA3AF]">YouTube Feed Preview (Dark Mode)</div>
+              <div className="flex gap-2.5 items-start">
+                <div className="w-24 h-14 rounded bg-gradient-to-br from-[#E85D2A]/40 to-[#1E293B] border border-white/[0.1] flex items-end justify-end p-1 shrink-0">
+                  <span className="px-1 rounded bg-black/80 text-[9px] font-mono text-white">
+                    {Math.max(1, Math.round(scenes.reduce((a, s) => a + (s.duration || 3), 0) / 60))}:00
+                  </span>
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-white line-clamp-2 leading-snug">
+                    {title || 'Your Video Title Here'}
+                  </div>
+                  <div className="text-[10px] text-[#9CA3AF] mt-0.5">Your Channel · 12K views · 2 hours ago</div>
+                </div>
+              </div>
+            </div>
+
+            {/* 63 & 64. Chapter Validator + SEO Tag Counter */}
+            <div className="p-2 rounded bg-[#0E1013] border border-white/[0.06] space-y-1">
+              <div className="flex items-center justify-between">
+                <span className="text-[#E5E7EB]">SEO Tags: {seoTagStats.totalChars} / 500 chars</span>
+                <span className={seoTagStats.overLimit ? 'text-rose-400 font-mono' : 'text-emerald-400 font-mono'}>
+                  {seoTagStats.overLimit ? `Over by ${seoTagStats.totalChars - 500}` : 'Safe'}
+                </span>
+              </div>
+              {!chapterCheck.valid && (
+                <div className="text-[10px] text-amber-300">
+                  {chapterCheck.issues[0]}
+                </div>
+              )}
+            </div>
+
+            {/* 67 & 68. Description Template + Newsletter Converter */}
+            <div className="space-y-1.5">
+              <div className="text-[10px] text-[#9CA3AF]">Description Template Variables</div>
+              <textarea
+                rows={3}
+                value={descTemplate}
+                onChange={(e) => setDescTemplate(e.target.value)}
+                className="w-full p-1.5 rounded bg-[#0E1013] border border-white/[0.1] text-[10px] font-mono text-[#D1D5DB]"
+              />
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const rendered = renderDescriptionTemplate(descTemplate, {
+                      title: title || 'Untitled',
+                      chapters: (youtubeKit?.chapters || []).map((c) => `${c.timestamp} ${c.label}`).join('\n'),
+                      credits: buildAttributionCreditsBlock(scenes),
+                      socialLinks: 'Subscribe for weekly breakdowns!',
+                    });
+                    void navigator.clipboard?.writeText(rendered);
+                  }}
+                  className="flex-1 px-2 py-1.5 rounded bg-white/[0.07] hover:bg-white/[0.14] text-white text-[10px]"
+                >
+                  Copy Rendered Description
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const md = convertScriptToNewsletterMarkdown(title, scenes);
+                    void navigator.clipboard?.writeText(md);
+                    setNewsletterCopied(true);
+                    setTimeout(() => setNewsletterCopied(false), 1800);
+                  }}
+                  className="flex-1 px-2 py-1.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 text-[10px]"
+                >
+                  {newsletterCopied ? 'Copied Markdown!' : 'Copy Newsletter Post'}
+                </button>
+              </div>
+            </div>
+
+            {/* 70. Launch-Day Checklist */}
+            <div className="space-y-1 pt-1 border-t border-white/[0.06]">
+              <div className="text-[10px] font-medium text-[#E5E7EB]">
+                Launch-Day Checklist ({Object.values(checkedLaunchIds).filter(Boolean).length}/{LAUNCH_DAY_CHECKLIST.length})
+              </div>
+              {LAUNCH_DAY_CHECKLIST.map((item) => (
+                <label key={item.id} className="flex items-center gap-1.5 text-[10px] text-[#D1D5DB] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(checkedLaunchIds[item.id])}
+                    onChange={(e) => setCheckedLaunchIds((prev) => ({ ...prev, [item.id]: e.target.checked }))}
+                  />
+                  <span className={checkedLaunchIds[item.id] ? 'line-through text-[#6B7280]' : ''}>{item.label}</span>
+                </label>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+      {/* Creator Analytics & Learning Loops (v2: Items 81-90) */}
+      <div className="rounded-md border border-white/[0.08] bg-[#101318] p-3 space-y-2.5">
+        <button
+          type="button"
+          onClick={() => setAnalyticsV2Open((v) => !v)}
+          className="w-full flex items-center justify-between text-xs font-semibold text-white"
+        >
+          <span>Creator Analytics &amp; Learning (v2)</span>
+          <span className="text-[10px] font-mono text-sky-300">
+            {formatEpisodeBadge(episodeNum)} · ~{quotaEst.estimatedTotalCalls} calls · {analyticsV2Open ? 'Hide' : 'Open'}
+          </span>
+        </button>
+
+        {analyticsV2Open && (
+          <div className="space-y-2.5 pt-2 border-t border-white/[0.06] text-[11px]">
+            {/* 84. Scene-Type Pacing Distribution */}
+            <div className="space-y-1">
+              <div className="text-[10px] text-[#9CA3AF]">Scene-Type Distribution</div>
+              <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                {pacingDist.map((slice) => (
+                  <div key={slice.category} className="px-2 py-1 rounded bg-[#0E1013] border border-white/[0.06] flex justify-between">
+                    <span className="text-[#D1D5DB]">{slice.category}</span>
+                    <span className="font-mono text-amber-300">{slice.pct}%</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* 85. Quota Estimator */}
+            <div className="text-[10px] text-emerald-300 bg-[#0E1013] p-2 rounded border border-white/[0.06]">
+              {quotaEst.note}
+            </div>
+
+            {/* 81. Manual Retention Drop-Off Marker Import */}
+            <div className="space-y-1">
+              <div className="text-[10px] text-[#9CA3AF]">Paste Retention Drop-Off Timestamps (e.g. 0:24, 1:15)</div>
+              <input
+                type="text"
+                value={dropOffInput}
+                onChange={(e) => setDropOffInput(e.target.value)}
+                placeholder="0:18, 1:05, 2:30"
+                className="w-full px-2 py-1 rounded bg-[#0E1013] border border-white/[0.1] text-[10px] font-mono text-white"
+              />
+              {dropMarkers.length > 0 && (
+                <div className="text-[10px] text-rose-300">
+                  Flagged {dropMarkers.length} scene(s): {dropMarkers.map((m) => `Scene ${m.sceneIndex + 1} (${m.label})`).join(' · ')}
+                </div>
+              )}
+            </div>
+
+            {/* 88. Series Episode Numbering */}
+            <div className="flex items-center justify-between gap-2 text-[10px]">
+              <span className="text-[#9CA3AF]">Series Episode Badge:</span>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="number"
+                  min={1}
+                  max={999}
+                  value={episodeNum}
+                  onChange={(e) => setEpisodeNum(Math.max(1, Number(e.target.value) || 1))}
+                  className="w-14 px-1.5 py-0.5 rounded bg-[#0E1013] border border-white/[0.1] text-right font-mono text-white"
+                />
+                <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-200 font-mono">
+                  {formatEpisodeBadge(episodeNum)}
+                </span>
+              </div>
+            </div>
+
+            {/* 90. Weekly Backup Reminder */}
+            {backupDue && (
+              <div className="p-2 rounded bg-amber-500/10 border border-amber-500/30 text-[10px] text-amber-200 flex items-center justify-between gap-2">
+                <span>Weekly backup due (7+ days since last archive).</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    try { localStorage.setItem(LAST_BACKUP_TIMESTAMP_KEY, new Date().toISOString()); } catch {}
+                  }}
+                  className="px-1.5 py-0.5 rounded bg-amber-500/25 text-white shrink-0"
+                >
+                  Mark Done
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

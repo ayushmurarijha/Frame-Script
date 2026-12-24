@@ -16,4 +16,15 @@ export function registerDiagnosticsRoutes(app: Express): void {
       ffmpegVersion: ffmpeg.version,
     });
   });
+
+  app.get('/api/diagnostics/bundle', (_req, res) => {
+    res.json({
+      exportedAt: new Date().toISOString(),
+      env: getEnvHealthSummary(),
+      quota: getDailyQuotaSnapshot(),
+      platform: process.platform,
+      arch: process.arch,
+      memoryMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
+    });
+  });
 }
