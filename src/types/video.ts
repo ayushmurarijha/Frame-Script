@@ -238,6 +238,10 @@ export interface SceneItem {
   focalPoint?: { x: number; y: number }; // 0..1 Ken Burns face/subject anchor
   secondaryPhotoUrl?: string; // second image for Dual-Image Split-Screen
   tickerText?: string; // optional scrolling stock/market ticker overlay
+  voiceGainDb?: number; // per-scene gain trim (-12..+6 dB)
+  voiceFadeInSec?: number; // per-scene fade-in (0..1.5s)
+  voiceFadeOutSec?: number; // per-scene fade-out (0..1.5s)
+  stereoPan?: number; // -1..+1 stereo pan (auto -0.25/+0.25 for dual stickman)
   voiceTakes?: Array<{
     id: string;
     audioBase64: string;
@@ -288,6 +292,11 @@ export interface AudioSettings {
   ambiencePreset?: AmbiencePreset;
   silenceBetweenScenesMs?: number; // 0 to 400ms global breathing room between scenes
   voiceEqPreset?: VoiceEqPreset;
+  declickDeesser?: boolean; // gentle FFmpeg adeclick + deesser pass
+  silenceTrimDb?: number; // adjustable dead-air trim threshold (-55..-20 dB)
+  mobileSpeakerEq?: boolean; // live WebAudio high-pass preview simulating phone speakers
+  musicBpm?: number; // BPM for timeline beat-grid visualizer (default 110)
+  showBeatGrid?: boolean; // toggle BPM beat-grid ticks on timeline
 }
 
 export type NarratorAvatarPresetId = 'aarav' | 'meera' | 'devon' | 'illustrated' | 'custom';

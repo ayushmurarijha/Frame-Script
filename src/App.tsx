@@ -75,6 +75,7 @@ import {
 } from './utils/timelineEditorOps';
 import { loadSavedOutroTemplate, saveOutroTemplate } from './utils/distributionTools';
 import { createSponsorSlotScene } from './utils/scriptResearchV2';
+import { buildAudioStemsManifest, computeVoiceSpeedMatch } from './utils/audioDesignV2';
 import type {
   AspectRatio,
   AudioSettings,
@@ -2303,6 +2304,24 @@ export default function App() {
               onUploadCustomAvatar={handleUploadCustomAvatar}
               onRegenerateAllVoices={() => void handleRegenerateAllVoices()}
               onGenerateMissingVoices={() => void handleGenerateMissingVoices()}
+              onSpeedMatchAll={() => {
+                const matched = computeVoiceSpeedMatch(scenes, 148);
+                const rateMap = new Map(matched.map((m) => [m.id, m.recommendedRate]));
+                setScenes((prev) =>
+                  prev.map((sc) => ({ ...sc, speechRate: rateMap.get(sc.id) ?? sc.speechRate })),
+                );
+                addDebugLog('Audio', `Normalized speaking rate across ${matched.length} scene(s) to ~148 WPM.`, 'success');
+              }}
+              onExportStemsManifest={() => {
+                const manifest = buildAudioStemsManifest(title || 'FrameScript', scenes);
+                const blob = new Blob([JSON.stringify(manifest, null, 2)], { type: 'application/json' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `${(title || 'framescript').toLowerCase().replace(/[^a-z0-9]+/g, '-')}-stems.json`;
+                a.click();
+                URL.revokeObjectURL(url);
+              }}
               pacingIssueCount={pacingIssueCount}
               onSplitLongScenes={() => void handleSplitLongScenes()}
               onCancelGeneration={handleCancelGeneration}
