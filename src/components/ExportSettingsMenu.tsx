@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { ChevronDown } from 'lucide-react';
+import { getOffscreenWorkerCapabilities } from '../engine/offscreenRenderWorker';
 import type { AspectRatio, ExportFps, ExportQuality, ExportResolution } from '../types/video';
 import {
   EXPORT_FPS_OPTIONS,
