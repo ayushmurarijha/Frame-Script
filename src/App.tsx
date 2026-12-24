@@ -61,6 +61,7 @@ import {
 import { assignSfxToScenes, chapterForWordIndex } from './utils/quoteMarkup';
 import { collectSourceCues } from './utils/sourceChips';
 import { applyPacingSplits, checkPacing } from './utils/pacingCheck';
+import { applyStatFixes, findStatMismatches } from './utils/statCheck';
 import { computeWaveformPeaks } from './utils/voiceIntelligence';
 import {
   applyBulkSceneUpdate,
@@ -1410,6 +1411,14 @@ export default function App() {
   };
 
   const pacingIssueCount = useMemo(() => checkPacing(scenes).length, [scenes]);
+  const statIssues = useMemo(() => findStatMismatches(scenes), [scenes]);
+
+  const handleFixStatNumbers = () => {
+    const res = applyStatFixes(scenes);
+    if (res.fixedCount === 0) return;
+    setScenes(res.scenes);
+    addDebugLog('Numbers', `Corrected ${res.fixedCount} card text(s) to match the spoken numbers.`, 'success');
+  };
 
   const handleSplitLongScenes = async () => {
     if (isGeneratingVoices || scenes.length === 0) return;
@@ -2458,6 +2467,8 @@ export default function App() {
               }}
               pacingIssueCount={pacingIssueCount}
               onSplitLongScenes={() => void handleSplitLongScenes()}
+              statIssues={statIssues}
+              onFixStatNumbers={handleFixStatNumbers}
               onCancelGeneration={handleCancelGeneration}
               onUploadCustomVoiceover={(file) => void handleUploadCustomVoiceover(file)}
               onToggleMusicPreview={() => void handleToggleMusicPreview()}

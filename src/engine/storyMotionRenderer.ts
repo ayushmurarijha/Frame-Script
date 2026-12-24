@@ -1,3 +1,4 @@
+import { pickVersusSides } from '../utils/versusSides.ts';
 import type {
   CinematicMood,
   DioramaSetting,
@@ -1431,7 +1432,7 @@ function renderVersusClash(
   ctx.fillStyle = leftGrad;
   ctx.fillRect(0, 0, w, h);
 
-  const leftTitle = cfg.metricStart || cfg.beats[0] || 'BEFORE';
+  const { left: leftTitle, right: rightTitle } = pickVersusSides(cfg);
   const lSize = Math.round(clamp(Math.min(w, h) * 0.066, sc(22), sc(48)));
   ctx.font = `700 ${lSize}px "Bricolage Grotesque", "Plus Jakarta Sans", sans-serif`;
   ctx.fillStyle = 'rgba(226, 232, 240, 0.88)';
@@ -1480,7 +1481,6 @@ function renderVersusClash(
   ctx.fillStyle = sheen;
   ctx.fillRect(0, 0, w, h);
 
-  const rightTitle = cfg.metricEnd || cfg.beats[cfg.beats.length - 1] || 'BREAKTHROUGH';
   const rSize = Math.round(clamp(Math.min(w, h) * (0.072 + shiftWin * 0.012), sc(24), sc(54)));
   ctx.font = `700 ${rSize}px "Bricolage Grotesque", "Plus Jakarta Sans", sans-serif`;
   ctx.fillStyle = '#FFFFFF';
