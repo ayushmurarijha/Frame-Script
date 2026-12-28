@@ -27,28 +27,73 @@ export interface DriveUploadResult {
 }
 
 
-interface ElectronDriveBridge {
+export interface ElectronDriveBridge {
   driveConfig?: () => Promise<{ configured: boolean }>;
+  openSettings?: () => Promise<{ ok: boolean }>;
+  onSettingsChanged?: (callback: (payload: { driveConfigured?: boolean }) => void) => () => void;
+  youtubeSignIn?: () => Promise<{ accessToken: string; email: string | null; displayName: string | null }>;
   driveSignIn?: () => Promise<{ accessToken: string; email: string | null; displayName: string | null }>;
   saveMp4Native?: (defaultName: string, bytes: Uint8Array) => Promise<{ canceled: boolean; filePath?: string }>;
 }
 
-function getElectronBridge(): ElectronDriveBridge | null {
+export function getElectronBridge(): ElectronDriveBridge | null {
   if (typeof window === 'undefined') return null;
   const b = (window as unknown as { studioSettings?: ElectronDriveBridge }).studioSettings;
   return b && typeof b.driveSignIn === 'function' ? b : null;
 }
 
 let electronDriveConfigured = false;
-if (typeof window !== 'undefined') {
+
+/**
+ * Asks the desktop shell whether a Google Client ID is saved. Called at start-up, whenever the
+ * Settings window saves, and when the app window regains focus, so the UI never stays stuck on
+ * "not configured" after the user fills in the Client ID.
+ */
+export async function refreshElectronDriveConfig(): Promise<boolean> {
   const bridge = getElectronBridge();
-  bridge?.driveConfig?.().then((res) => {
-    electronDriveConfigured = Boolean(res?.configured);
-    notifyAuthListeners();
-  }).catch(() => {});
+  if (!bridge?.driveConfig) return electronDriveConfigured;
+  try {
+    const res = await bridge.driveConfig();
+    const next = Boolean(res?.configured);
+    if (next !== electronDriveConfigured) {
+      electronDriveConfigured = next;
+      notifyAuthListeners();
+    }
+  } catch {
+    // keep the previous value
+  }
+  return electronDriveConfigured;
 }
 
-function getGoogleClientId(): string {
+/** True when running inside the desktop app. */
+export function hasDesktopBridge(): boolean {
+  return getElectronBridge() !== null;
+}
+
+/** Opens the desktop Settings window (no-op in a normal browser). */
+export function openDesktopSettings(): boolean {
+  const bridge = getElectronBridge();
+  if (!bridge?.openSettings) return false;
+  void bridge.openSettings();
+  return true;
+}
+
+if (typeof window !== 'undefined') {
+  void refreshElectronDriveConfig();
+  getElectronBridge()?.onSettingsChanged?.((payload) => {
+    if (typeof payload?.driveConfigured === 'boolean') {
+      electronDriveConfigured = payload.driveConfigured;
+      notifyAuthListeners();
+    }
+    void refreshElectronDriveConfig();
+  });
+  window.addEventListener('focus', () => void refreshElectronDriveConfig());
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') void refreshElectronDriveConfig();
+  });
+}
+
+export function getGoogleClientId(): string {
   const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
   return (env?.VITE_GOOGLE_CLIENT_ID || '').trim();
 }
@@ -92,7 +137,7 @@ interface GisTokenClient {
   requestAccessToken: (overrideConfig?: { prompt?: string }) => void;
 }
 
-interface GoogleOAuth2Api {
+export interface GoogleOAuth2Api {
   initTokenClient: (config: {
     client_id: string;
     scope: string;
@@ -104,7 +149,7 @@ interface GoogleOAuth2Api {
 
 let gisLoadPromise: Promise<GoogleOAuth2Api> | null = null;
 
-function loadGoogleIdentityServices(): Promise<GoogleOAuth2Api> {
+export function loadGoogleIdentityServices(): Promise<GoogleOAuth2Api> {
   const win = window as unknown as { google?: { accounts?: { oauth2?: GoogleOAuth2Api } } };
   if (win.google?.accounts?.oauth2) {
     return Promise.resolve(win.google.accounts.oauth2);
@@ -145,6 +190,11 @@ function loadGoogleIdentityServices(): Promise<GoogleOAuth2Api> {
 export async function signInWithGoogleDrive(): Promise<DriveAuthState> {
   const electronBridge = getElectronBridge();
   if (electronBridge?.driveSignIn) {
+    if (!(await refreshElectronDriveConfig())) {
+      throw new Error(
+        'Google Drive is not configured yet. Open Settings (File → Settings, or Cmd/Ctrl+,) and paste your Google Desktop Client ID.',
+      );
+    }
     const res = await electronBridge.driveSignIn();
     inMemoryDriveAccessToken = res.accessToken;
     inMemoryUserEmail = res.email;

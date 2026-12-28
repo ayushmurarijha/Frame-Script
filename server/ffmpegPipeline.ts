@@ -13,6 +13,16 @@ import {
   isValidSegmentDuration,
   purgeOrphanedRenderJobs,
 } from './renderPerformance.ts';
+import { FfmpegStdinPipeSession } from './ffmpegStdinPipe.ts';
+import { buildLoudnormFilter, parseLoudnormJsonOutput } from './audioSidechainDucking.ts';
+import {
+  createRenderCheckpoint,
+  getPendingSceneIndices,
+  loadCheckpointFromDisk,
+  recordCompletedSceneSegment,
+  saveCheckpointToDisk,
+  type RenderCheckpoint,
+} from './proxyAndResume.ts';
 import {
   DEFAULT_EXPORT_QUALITY,
   EXPORT_QUALITY_PROFILES,
@@ -66,6 +76,20 @@ interface RenderJobMeta {
   segmentDurations: Map<number, number>;
   outputMp4Path: string | null;
   frameBytesWritten: number;
+  /** Open ffmpeg stdin pipes by scene index (only when FRAMESCRIPT_STDIN_PIPE=1 and the encoder is libx264). */
+  pipeSessions: Map<number, { session: FfmpegStdinPipeSession; nextFrame: number }>;
+  /** Per-scene render checkpoint so an interrupted export can continue instead of restarting. */
+  checkpoint: RenderCheckpoint;
+  checkpointPath: string;
+}
+
+/**
+ * Zero-disk frame streaming: JPEG frames go straight into ffmpeg's stdin instead of thousands of
+ * temp files. Off by default; enable with FRAMESCRIPT_STDIN_PIPE=1. It is only used with the
+ * software encoder because a piped scene cannot be replayed if a hardware encoder fails.
+ */
+export function isStdinPipeEnabled(): boolean {
+  return process.env.FRAMESCRIPT_STDIN_PIPE === '1';
 }
 
 const activeJobs = new Map<string, RenderJobMeta>();
@@ -101,6 +125,11 @@ export function startRenderJobSweeper(intervalMs = 5 * 60 * 1000): () => void {
   return () => clearInterval(timer);
 }
 
+function abortPipeSessions(meta: RenderJobMeta): void {
+  for (const { session } of meta.pipeSessions.values()) session.abort();
+  meta.pipeSessions.clear();
+}
+
 export function isJpeg(buf: Buffer): boolean {
   return buf.length > 4 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
 }
@@ -110,6 +139,7 @@ export function sweepExpiredRenderJobs() {
   for (const [jobId, meta] of activeJobs.entries()) {
     if (meta.expiresAt <= now) {
       activeJobs.delete(jobId);
+      abortPipeSessions(meta);
       try {
         fs.rmSync(meta.jobDir, { recursive: true, force: true });
       } catch {
@@ -176,6 +206,9 @@ export function initRenderJob(params: {
     segmentDurations: new Map<number, number>(),
     outputMp4Path: null,
     frameBytesWritten: 0,
+    pipeSessions: new Map(),
+    checkpoint: createRenderCheckpoint(jobId, '', 0),
+    checkpointPath: resolveInsideJob(jobDir, 'checkpoint.json'),
   };
   activeJobs.set(jobId, meta);
   return meta;
@@ -236,9 +269,117 @@ export function appendSceneFrames(params: {
   return { written };
 }
 
+/** Output-side ffmpeg arguments shared by the on-disk and the piped scene encode. */
+function sceneEncodeOutputArgs(meta: RenderJobMeta, encoder: 'h264_videotoolbox' | 'libx264'): string[] {
+  const profile = EXPORT_QUALITY_PROFILES[meta.quality];
+  return [
+    '-vf',
+    `scale=${meta.width}:${meta.height}:in_range=full:out_range=tv:out_color_matrix=bt709:flags=lanczos`,
+    ...buildVideoEncoderArgs(encoder, profile.preset, profile.crf, meta.width, meta.height),
+    '-pix_fmt',
+    'yuv420p',
+    '-color_primaries',
+    'bt709',
+    '-color_trc',
+    'bt709',
+    '-colorspace',
+    'bt709',
+    '-color_range',
+    'tv',
+    '-video_track_timescale',
+    String(meta.fps * 1000),
+    '-vsync',
+    'cfr',
+    '-r',
+    String(meta.fps),
+  ];
+}
+
+/**
+ * Stores or streams one batch of scene frames. Falls back to the on-disk path unless stdin
+ * piping is enabled and usable. Re-sent batches (client retries) are acknowledged without
+ * writing twice.
+ */
+export async function appendSceneFramesAuto(params: {
+  jobId: string;
+  sceneIndex: number;
+  startFrameIndex: number;
+  framesDataUrls: string[];
+}): Promise<{ written: number; mode: 'disk' | 'pipe' }> {
+  const { jobId, sceneIndex, startFrameIndex, framesDataUrls } = params;
+  if (!isStdinPipeEnabled()) {
+    return { ...appendSceneFrames(params), mode: 'disk' };
+  }
+  if (!isValidJobId(jobId)) throw new Error('Invalid render job ID.');
+  const meta = activeJobs.get(jobId);
+  if (!meta) throw new Error('Render job not found or expired.');
+
+  const bin = resolveFfmpegBin();
+  const existing = meta.pipeSessions.get(sceneIndex);
+  const usePipe = existing !== undefined || (startFrameIndex === 0 && (await detectHardwareVideoEncoder(bin)) === 'libx264');
+  if (!usePipe) {
+    return { ...appendSceneFrames(params), mode: 'disk' };
+  }
+
+  if (!Number.isInteger(sceneIndex) || sceneIndex < 0 || sceneIndex > RENDER_LIMITS.maxScenes) {
+    throw new Error('Invalid scene index.');
+  }
+  if (!Array.isArray(framesDataUrls) || framesDataUrls.length === 0) throw new Error('No video frames provided.');
+  if (framesDataUrls.length > RENDER_LIMITS.maxFramesPerRequest) {
+    throw new Error(`Too many frames in one request (max ${RENDER_LIMITS.maxFramesPerRequest}).`);
+  }
+  if (!Number.isInteger(startFrameIndex) || startFrameIndex < 0 || startFrameIndex + framesDataUrls.length > RENDER_LIMITS.maxFramesPerScene) {
+    throw new Error('Invalid frame index range.');
+  }
+
+  let state = existing;
+  if (state && startFrameIndex + framesDataUrls.length <= state.nextFrame) {
+    return { written: 0, mode: 'pipe' }; // duplicate retry of a batch that was already streamed
+  }
+  if (state && startFrameIndex !== state.nextFrame) {
+    throw new Error(`Frames for scene ${sceneIndex + 1} arrived out of order (expected frame ${state.nextFrame}).`);
+  }
+  if (!state) {
+    const segmentPath = resolveInsideJob(meta.jobDir, `scene_${String(sceneIndex).padStart(4, '0')}.mp4`);
+    const session = new FfmpegStdinPipeSession({
+      ffmpegBin: bin,
+      width: meta.width,
+      height: meta.height,
+      fps: meta.fps,
+      outputPath: segmentPath,
+      customOutputArgs: sceneEncodeOutputArgs(meta, 'libx264'),
+    });
+    session.start();
+    state = { session, nextFrame: 0 };
+    meta.pipeSessions.set(sceneIndex, state);
+  }
+
+  meta.expiresAt = Date.now() + JOB_TTL_MS;
+  let written = 0;
+  try {
+    for (const raw of framesDataUrls) {
+      if (typeof raw !== 'string') continue;
+      const commaIdx = raw.indexOf(',');
+      const buf = Buffer.from(commaIdx >= 0 ? raw.slice(commaIdx + 1) : raw, 'base64');
+      if (!isJpeg(buf)) throw new Error('Frame is not a valid JPEG image.');
+      if (buf.length > RENDER_LIMITS.maxFrameBytes) throw new Error('Frame image is too large.');
+      await state.session.writeFrame(buf);
+      state.nextFrame += 1;
+      written++;
+    }
+  } catch (err) {
+    state.session.abort();
+    meta.pipeSessions.delete(sceneIndex);
+    throw err;
+  }
+  return { written, mode: 'pipe' };
+}
+
 export async function encodeSceneSegment(params: {
   jobId: string;
   sceneIndex: number;
+  /** Optional fingerprint of the scene's visuals so a later export can reuse this segment. */
+  sceneHash?: string;
 }): Promise<{ sceneIndex: number; segmentBytes: number }> {
   const { jobId, sceneIndex } = params;
   if (!isValidJobId(jobId)) throw new Error('Invalid render job ID.');
@@ -260,69 +401,80 @@ export async function encodeSceneSegment(params: {
     }
   }
 
-  const bin = resolveFfmpegBin();
-  // Encoding time grows with scene length, so scale the timeout instead of using a fixed 3 minutes.
-  let sceneFrameCount = 0;
-  try {
-    sceneFrameCount = fs.readdirSync(sceneDir).length;
-  } catch {
-    // directory missing; ffmpeg will report the real error
-  }
-  const profile = EXPORT_QUALITY_PROFILES[meta.quality];
-  const encodeTimeoutMs = getSceneEncodeTimeoutMs(sceneFrameCount, meta.width, meta.height, meta.quality);
-  const hwEncoder = await detectHardwareVideoEncoder(bin);
-  const runEncodeWith = async (encoder: 'h264_videotoolbox' | 'libx264') => {
-    await execFileAsync(
-      bin,
-      [
-        '-y',
-        '-framerate',
-        String(meta.fps),
-        '-i',
-        framePattern,
-        '-vf',
-        `scale=${meta.width}:${meta.height}:in_range=full:out_range=tv:out_color_matrix=bt709:flags=lanczos`,
-        ...buildVideoEncoderArgs(encoder, profile.preset, profile.crf, meta.width, meta.height),
-        '-pix_fmt',
-        'yuv420p',
-        '-color_primaries',
-        'bt709',
-        '-color_trc',
-        'bt709',
-        '-colorspace',
-        'bt709',
-        '-color_range',
-        'tv',
-        '-video_track_timescale',
-        String(meta.fps * 1000),
-        '-vsync',
-        'cfr',
-        '-r',
-        String(meta.fps),
-        segmentPath,
-      ],
-      { timeout: encodeTimeoutMs, maxBuffer: 16 * 1024 * 1024 },
-    );
-  };
-
-  try {
+  const pipeState = meta.pipeSessions.get(sceneIndex);
+  if (pipeState) {
+    // Frames were streamed straight into ffmpeg; closing stdin finishes the segment.
     try {
-      await runEncodeWith(hwEncoder);
-    } catch (hwErr) {
-      if (hwEncoder === 'h264_videotoolbox') {
-        console.warn('h264_videotoolbox failed, falling back to libx264:', hwErr);
-        await runEncodeWith('libx264');
-      } else {
-        throw hwErr;
-      }
+      await pipeState.session.finalize();
+    } finally {
+      meta.pipeSessions.delete(sceneIndex);
+      meta.frameBytesWritten = 0;
     }
-  } finally {
-    // Always purge raw JPEG frames immediately to keep disk & RAM usage minimal across 40+ scenes
-    meta.frameBytesWritten = 0;
+  } else {
+    const bin = resolveFfmpegBin();
+    // Encoding time grows with scene length, so scale the timeout instead of using a fixed 3 minutes.
+    let sceneFrameCount = 0;
     try {
-      fs.rmSync(sceneDir, { recursive: true, force: true });
+      sceneFrameCount = fs.readdirSync(sceneDir).length;
     } catch {
-      // ignore cleanup error
+      // directory missing; ffmpeg will report the real error
+    }
+    const profile = EXPORT_QUALITY_PROFILES[meta.quality];
+    const encodeTimeoutMs = getSceneEncodeTimeoutMs(sceneFrameCount, meta.width, meta.height, meta.quality);
+    const hwEncoder = await detectHardwareVideoEncoder(bin);
+    const runEncodeWith = async (encoder: 'h264_videotoolbox' | 'libx264') => {
+      await execFileAsync(
+        bin,
+        [
+          '-y',
+          '-framerate',
+          String(meta.fps),
+          '-i',
+          framePattern,
+          '-vf',
+          `scale=${meta.width}:${meta.height}:in_range=full:out_range=tv:out_color_matrix=bt709:flags=lanczos`,
+          ...buildVideoEncoderArgs(encoder, profile.preset, profile.crf, meta.width, meta.height),
+          '-pix_fmt',
+          'yuv420p',
+          '-color_primaries',
+          'bt709',
+          '-color_trc',
+          'bt709',
+          '-colorspace',
+          'bt709',
+          '-color_range',
+          'tv',
+          '-video_track_timescale',
+          String(meta.fps * 1000),
+          '-vsync',
+          'cfr',
+          '-r',
+          String(meta.fps),
+          segmentPath,
+        ],
+        { timeout: encodeTimeoutMs, maxBuffer: 16 * 1024 * 1024 },
+      );
+    };
+
+    try {
+      try {
+        await runEncodeWith(hwEncoder);
+      } catch (hwErr) {
+        if (hwEncoder === 'h264_videotoolbox') {
+          console.warn('h264_videotoolbox failed, falling back to libx264:', hwErr);
+          await runEncodeWith('libx264');
+        } else {
+          throw hwErr;
+        }
+      }
+    } finally {
+      // Always purge raw JPEG frames immediately to keep disk & RAM usage minimal across 40+ scenes
+      meta.frameBytesWritten = 0;
+      try {
+        fs.rmSync(sceneDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup error
+      }
     }
   }
 
@@ -353,7 +505,45 @@ export async function encodeSceneSegment(params: {
   }
   meta.expiresAt = Date.now() + JOB_TTL_MS;
   const stat = fs.statSync(segmentPath);
+  try {
+    meta.checkpoint = recordCompletedSceneSegment(
+      meta.checkpoint,
+      sceneIndex,
+      params.sceneHash || `scene-${sceneIndex}`,
+      segmentPath,
+    );
+    saveCheckpointToDisk(meta.checkpointPath, meta.checkpoint);
+  } catch {
+    // checkpointing is best-effort and must never fail an export
+  }
   return { sceneIndex, segmentBytes: stat.size };
+}
+
+/**
+ * Which scenes of a still-alive render job can be reused for a new export attempt. `sceneHashes`
+ * are the client's fingerprints for the current project; only segments whose fingerprint matches
+ * and whose file still exists count as done.
+ */
+export function getJobResumeStatus(
+  jobId: string,
+  sceneHashes: string[],
+): { alive: boolean; hasAudio: boolean; pending: number[]; completed: number } {
+  if (!isValidJobId(jobId) || !Array.isArray(sceneHashes) || sceneHashes.length > RENDER_LIMITS.maxScenes + 1) {
+    return { alive: false, hasAudio: false, pending: [], completed: 0 };
+  }
+  const meta = activeJobs.get(jobId);
+  if (!meta) return { alive: false, hasAudio: false, pending: [], completed: 0 };
+  // A resume restarts any scene that was mid-upload, so drop its half-written stdin stream.
+  abortPipeSessions(meta);
+  const checkpoint = loadCheckpointFromDisk(meta.checkpointPath) ?? meta.checkpoint;
+  const pending = getPendingSceneIndices(checkpoint, sceneHashes);
+  meta.expiresAt = Date.now() + JOB_TTL_MS;
+  return {
+    alive: true,
+    hasAudio: Boolean(meta.audioPath && fs.existsSync(meta.audioPath)),
+    pending,
+    completed: sceneHashes.length - pending.length,
+  };
 }
 
 export function saveJobMasterAudio(
@@ -444,18 +634,43 @@ export async function finalizeRenderJob(params: {
       totalDuration += segDur;
     }
 
+    // Pass 1 measures the mastered track; pass 2 applies loudnorm in linear mode with those
+    // measurements, which lands on -14 LUFS accurately without single-pass pumping.
+    const preChain = [
+      'highpass=f=80',
+      getVoiceEqFilter(voiceEqPreset),
+      'acompressor=threshold=-20dB:ratio=2.5:attack=10:release=120',
+    ].filter(Boolean);
+    const loudnormOpts = { targetLufs: -14, truePeakDb: -1.5, loudnessRange: 11 };
+    let measured = null as ReturnType<typeof parseLoudnormJsonOutput>;
+    try {
+      const pass1 = await execFileAsync(
+        bin,
+        [
+          '-hide_banner',
+          '-nostats',
+          '-i',
+          meta.audioPath,
+          '-af',
+          [...preChain, buildLoudnormFilter({ ...loudnormOpts, printJson: true })].join(','),
+          '-f',
+          'null',
+          '-',
+        ],
+        { timeout: 10 * 60_000, maxBuffer: 16 * 1024 * 1024 },
+      ).catch((e: { stderr?: string }) => ({ stdout: '', stderr: String(e?.stderr || '') }));
+      measured = parseLoudnormJsonOutput(pass1.stderr || '');
+    } catch {
+      measured = null;
+    }
+
     args.push(
       '-i',
       meta.audioPath,
       '-c:v',
       'copy',
       '-af',
-      [
-        'highpass=f=80',
-        getVoiceEqFilter(voiceEqPreset),
-        'acompressor=threshold=-20dB:ratio=2.5:attack=10:release=120',
-        'loudnorm=I=-14:TP=-1.5:LRA=11',
-      ].filter(Boolean).join(','),
+      [...preChain, buildLoudnormFilter(loudnormOpts, measured ?? undefined)].join(','),
       '-c:a',
       'aac',
       '-b:a',
@@ -523,6 +738,7 @@ export function cleanupRenderJob(jobId: string) {
   const meta = activeJobs.get(jobId);
   activeJobs.delete(jobId);
   if (meta) {
+    abortPipeSessions(meta);
     try {
       fs.rmSync(meta.jobDir, { recursive: true, force: true });
     } catch {

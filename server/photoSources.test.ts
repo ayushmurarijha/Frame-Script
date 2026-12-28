@@ -25,6 +25,18 @@ test('openverse keeps only allowlisted origins with known size', () => {
   assert.equal(out[0].description, 'cricket');
 });
 
+test('openverse accepts museum and archive hosts that are on the allowlist', () => {
+  const out = normalizeOpenverse({
+    results: [
+      { url: 'https://images.metmuseum.org/CRDImages/as/original/DP1.jpg', width: 3000, height: 2000, title: 'Mumbai harbour' },
+      { url: 'https://tile.loc.gov/storage-services/img.jpg', width: 3000, height: 2000, title: 'Archive' },
+      { url: 'https://random-cdn.example.net/x.jpg', width: 3000, height: 2000, title: 'Unknown host' },
+    ],
+  });
+  assert.equal(out.length, 2);
+  for (const p of out) assert.ok(isAllowedHttpsUrl(p.url, EXTERNAL_IMAGE_HOSTS), p.url);
+});
+
 test('pexels, pixabay, unsplash, nasa normalise to delivered sizes', () => {
   const px = normalizePexels({ photos: [{ width: 4000, height: 2000, alt: 'night stadium', photographer: 'Raj', src: { large2x: 'https://images.pexels.com/x.jpg' } }] });
   assert.deepEqual([px[0].width, px[0].height], [1880, 940]);
@@ -41,7 +53,10 @@ test('pexels, pixabay, unsplash, nasa normalise to delivered sizes', () => {
 
 test('providers depend on keys and query, and can be disabled', () => {
   assert.deepEqual(activeProviders({}, 'ipl stadium'), ['openverse']);
-  assert.deepEqual(activeProviders({ PEXELS_API_KEY: 'k', UNSPLASH_ACCESS_KEY: 'u' }, 'isro rocket launch'), ['pexels', 'unsplash', 'nasa']);
+  // Openverse now runs in parallel with stock providers instead of only as a fallback.
+  assert.deepEqual(activeProviders({ PEXELS_API_KEY: 'k', UNSPLASH_ACCESS_KEY: 'u' }, 'isro rocket launch'), ['pexels', 'unsplash', 'openverse', 'nasa']);
+  assert.deepEqual(activeProviders({ PIXABAY_API_KEY: 'p' }, 'cricket crowd'), ['pixabay', 'openverse']);
+  assert.ok(activeProviders({}, 'chandrayaan landing').includes('nasa'));
   assert.deepEqual(activeProviders({ PEXELS_API_KEY: 'k', EXTRA_PHOTO_SOURCES: '0' }, 'x'), []);
 });
 

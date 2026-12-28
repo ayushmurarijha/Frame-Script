@@ -1,3 +1,4 @@
+import { extractViralShortsCandidates } from '../utils/autoClipperAndCloudSync';
 import {
   computeSceneTypeDistribution,
   estimateProductionQuota,
@@ -10,7 +11,6 @@ import { useMemo, useState } from 'react';
 import {
   analyzeTitleCtr,
   buildAttributionCreditsBlock,
-  extractTopShortClips,
   generateCommunityPoll,
   generatePinnedComments,
   repurposeScriptToSocial,
@@ -92,7 +92,7 @@ export function YouTubeKitPanel({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const sourcesBlock = buildSourcesBlock(scenes);
   const unsourced = findUnsourcedNumbers(scenes);
-  const shortClips = useMemo(() => extractTopShortClips(scenes, 3), [scenes]);
+  const shortClips = useMemo(() => extractViralShortsCandidates(scenes, { maxClips: 5 }), [scenes]);
   const pinnedComments = useMemo(() => generatePinnedComments(title, script), [title, script]);
   const communityPoll = useMemo(() => generateCommunityPoll(title, script), [title, script]);
   const attributionCredits = useMemo(() => buildAttributionCreditsBlock(scenes), [scenes]);
@@ -449,7 +449,7 @@ export function YouTubeKitPanel({
         {/* 1. Multi-Short Auto-Extractor */}
         {shortClips.length > 0 && (
           <div className="space-y-2">
-            <div className="text-xs font-medium text-[#E5E7EB]">Top 3 Auto-Extracted Shorts (30–50s)</div>
+            <div className="text-xs font-medium text-[#E5E7EB]">Top 5 Viral Short Candidates (20–60s)</div>
             <div className="space-y-1.5">
               {shortClips.map((clip) => (
                 <div key={clip.id} className="p-2.5 rounded-md bg-[#101318] border border-white/[0.08] space-y-1">
@@ -457,7 +457,10 @@ export function YouTubeKitPanel({
                     <span className="font-medium text-white">{clip.label}</span>
                     <span className="font-mono text-emerald-400">{clip.durationSec}s · Score {clip.score}</span>
                   </div>
-                  <div className="text-[11px] text-[#9CA3AF] truncate">{clip.hookSnippet}</div>
+                  <div className="text-[11px] text-[#9CA3AF] truncate">{clip.hookLine}</div>
+                  {clip.reasons.length > 0 && (
+                    <div className="text-[10px] text-[#6B7280]">{clip.reasons.slice(0, 3).join(' · ')}</div>
+                  )}
                   {onSpinOffClip && (
                     <button
                       type="button"

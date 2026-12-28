@@ -21,17 +21,33 @@ export interface ExternalPhoto {
 
 /** Hosts the image proxy may fetch from, in addition to Wikimedia. */
 export const EXTERNAL_IMAGE_HOSTS = [
+  // Stock APIs
   'images.pexels.com',
   'images.unsplash.com',
   'cdn.pixabay.com',
   'pixabay.com',
-  'images-assets.nasa.gov',
-  'live.staticflickr.com',
+  // Openverse proxy plus the large open-license sources it indexes
   'api.openverse.org',
+  'live.staticflickr.com',
+  'images.metmuseum.org',
+  'ids.si.edu',
+  'tile.loc.gov',
+  'www.loc.gov',
+  'iiif.wellcomecollection.org',
+  'images.rawpixel.com',
+  'media.rawpixel.com',
+  'cdn.stocksnap.io',
+  // NASA
+  'images-assets.nasa.gov',
+  'apod.nasa.gov',
+  'www.nasa.gov',
 ] as const;
 
-const OPENVERSE_ORIGIN_HOSTS = new Set(['live.staticflickr.com', 'images-assets.nasa.gov']);
-const SPACE_QUERY = /\b(nasa|isro|space|rocket|satellite|moon|lunar|mars|orbit|astronaut|galaxy|launch|telescope|planet|earth from space)\b/i;
+// Openverse results are kept when their image host is on the proxy allowlist above, so adding a
+// trusted host there widens both the search results and what the image proxy may fetch.
+const OPENVERSE_ORIGIN_HOSTS: ReadonlySet<string> = new Set(EXTERNAL_IMAGE_HOSTS);
+const SPACE_QUERY =
+  /\b(nasa|isro|space|spacex|rocket|satellite|moon|lunar|mars|orbit|astronaut|galaxy|launch|telescope|planet|chandrayaan|mangalyaan|aerospace|aviation|aircraft|shuttle|earth from space|climate|hurricane|cyclone|volcano|science|laboratory)\b/i;
 
 type Json = Record<string, unknown>;
 const asArray = (v: unknown): Json[] => (Array.isArray(v) ? (v as Json[]) : []);
@@ -179,8 +195,9 @@ export function activeProviders(env: ProviderEnv, query = ''): PhotoProvider[] {
   if (env.PEXELS_API_KEY) list.push('pexels');
   if (env.PIXABAY_API_KEY) list.push('pixabay');
   if (env.UNSPLASH_ACCESS_KEY) list.push('unsplash');
-  // Only fall back to Openverse if no stock API keys are configured
-  if (list.length === 0) list.push('openverse');
+  // Openverse needs no key and returns editorial/documentary photos that stock sites lack,
+  // so it always runs next to the stock providers (results are ranked together later).
+  list.push('openverse');
   if (SPACE_QUERY.test(query)) list.push('nasa');
   return list;
 }

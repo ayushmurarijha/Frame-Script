@@ -156,3 +156,49 @@ export async function synthesizeOfflineTtsWavBase64(req: OfflineTtsRequest): Pro
     }
   }
 }
+
+/** Duration of a PCM WAV file from its header. Returns 0 when the header cannot be read. */
+export function wavDurationSec(wav: Buffer): number {
+  if (wav.length < 44 || wav.toString('ascii', 0, 4) !== 'RIFF' || wav.toString('ascii', 8, 12) !== 'WAVE') return 0;
+  let offset = 12;
+  let byteRate = 0;
+  while (offset + 8 <= wav.length) {
+    const id = wav.toString('ascii', offset, offset + 4);
+    const size = wav.readUInt32LE(offset + 4);
+    if (id === 'fmt ' && offset + 20 <= wav.length) {
+      byteRate = wav.readUInt32LE(offset + 16);
+    } else if (id === 'data') {
+      const dataBytes = Math.min(size, wav.length - offset - 8);
+      return byteRate > 0 ? Number((dataBytes / byteRate).toFixed(3)) : 0;
+    }
+    offset += 8 + size + (size % 2);
+  }
+  return 0;
+}
+
+/** True when at least one local engine (Kokoro, Piper, macOS say) is installed. */
+export function offlineTtsAvailable(engines: OfflineTtsEngineInfo[] = detectOfflineTtsEngines()): boolean {
+  return engines.some((e) => e.available);
+}
+
+/** Cloud errors where a local voice is a sensible fallback (quota, outage, missing key). */
+export function isOfflineFallbackStatus(status: number): boolean {
+  return status === 429 || status === 503 || status === 502 || status === 504 || status === 401 || status === 500;
+}
+
+export interface OfflineClip {
+  engine: OfflineTtsEngineId;
+  audioBase64: string;
+  mimeType: string;
+  durationSec: number;
+}
+
+/** Synthesizes one narration line locally and reports its real duration. */
+export async function synthesizeOfflineClip(req: OfflineTtsRequest): Promise<OfflineClip> {
+  const out = await synthesizeOfflineTtsWavBase64(req);
+  const durationSec = wavDurationSec(Buffer.from(out.audioBase64, 'base64'));
+  if (!(durationSec > 0)) {
+    throw new Error(`Local TTS engine "${out.engine}" produced an unreadable WAV file.`);
+  }
+  return { engine: out.engine, audioBase64: out.audioBase64, mimeType: out.mimeType, durationSec };
+}

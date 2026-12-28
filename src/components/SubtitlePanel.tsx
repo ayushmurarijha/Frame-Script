@@ -1,7 +1,10 @@
 import { buildClickableTranscriptWords } from '../utils/subtitleTypographyV2';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
+import { parseCustomFontFileName, registerCustomFontInDocument } from '../utils/wordRetimingAndFonts';
 import {
   CURATED_SUBTITLE_FONTS,
+  listCustomSubtitleFonts,
+  registerCustomSubtitleFont,
   buildAssContent,
   buildEnglishSrtContent,
   buildVttContent,
@@ -68,6 +71,34 @@ const ACCENT_SWATCHES = [
 ];
 
 export function SubtitlePanel({ subtitles, scenes = [], onChange, onSeekToTime }: SubtitlePanelProps) {
+  const fontInputRef = useRef<HTMLInputElement>(null);
+  const [customFonts, setCustomFonts] = useState<string[]>(() => listCustomSubtitleFonts());
+  const [fontNote, setFontNote] = useState<string | null>(null);
+
+  const handleFontFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const added: string[] = [];
+    for (const file of Array.from(files)) {
+      const parsed = parseCustomFontFileName(file.name);
+      if (!parsed) {
+        setFontNote(`${file.name}: use a .ttf, .otf, .woff or .woff2 file.`);
+        continue;
+      }
+      const ok = await registerCustomFontInDocument({ ...parsed, url: URL.createObjectURL(file) });
+      if (ok) {
+        registerCustomSubtitleFont(parsed.family);
+        added.push(parsed.family);
+      } else {
+        setFontNote(`${file.name}: the browser could not load this font.`);
+      }
+    }
+    if (added.length > 0) {
+      setCustomFonts(listCustomSubtitleFonts());
+      setFontNote(`Added ${added.join(', ')}. Custom fonts last for this session; add the file again after a reload.`);
+      update({ fontFamily: added[added.length - 1] as SubtitleSettings['fontFamily'] });
+    }
+  };
+
   const [brandPresets, setBrandPresets] = useState(() => loadSavedBrandPresets());
   const [newPresetName, setNewPresetName] = useState('');
 
@@ -193,7 +224,31 @@ export function SubtitlePanel({ subtitles, scenes = [], onChange, onSeekToTime }
               {f.label}
             </option>
           ))}
+          {customFonts.map((family) => (
+            <option key={`custom-${family}`} value={family}>
+              {family} (your file)
+            </option>
+          ))}
         </select>
+        <input
+          ref={fontInputRef}
+          type="file"
+          accept=".ttf,.otf,.woff,.woff2"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            void handleFontFiles(e.target.files);
+            e.target.value = '';
+          }}
+        />
+        <button
+          type="button"
+          onClick={() => fontInputRef.current?.click()}
+          className="mt-1.5 text-[11px] text-[#F59E0B] hover:text-[#FBBF24]"
+        >
+          Add your own font file
+        </button>
+        {fontNote && <div className="mt-1 text-[11px] text-[#8B93A1]">{fontNote}</div>}
       </div>
 
       <div>

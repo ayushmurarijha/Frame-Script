@@ -1,5 +1,6 @@
 import { type ChangeEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { suggestPhoneticHints } from '../utils/voiceIntelligence';
+import { getOfflineTtsFallback, setOfflineTtsFallback } from '../utils/offlineTtsPref';
 import { AMBIENCE_PRESETS, VOICE_EQ_PRESETS, type LoudnessMetrics } from '../utils/audioMastering';
 import type { StatIssue } from '../utils/statCheck.ts';
 import { Loader2, Mic, Music, Play, Square, Upload, UserRound, X } from 'lucide-react';
@@ -83,6 +84,7 @@ export function AudioPanel({
   const fileRef = useRef<HTMLInputElement | null>(null);
   const voiceFileRef = useRef<HTMLInputElement | null>(null);
   const avatarFileRef = useRef<HTMLInputElement | null>(null);
+  const [offlineTts, setOfflineTts] = useState<boolean>(() => getOfflineTtsFallback());
   const [pronDict, setPronDict] = useState<Record<string, string>>({});
   const [newPronTerm, setNewPronTerm] = useState('');
   const [newPronSpoken, setNewPronSpoken] = useState('');
@@ -543,6 +545,24 @@ export function AudioPanel({
             type="checkbox"
             checked={audio.trimDeadAir !== false}
             onChange={(e) => update({ trimDeadAir: e.target.checked })}
+            className="w-4 h-4 accent-[#E85D2A] rounded shrink-0"
+          />
+        </label>
+
+        <label className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-md border border-white/[0.08] bg-[#101318] cursor-pointer">
+          <div>
+            <div className="text-xs font-medium text-[#E5E7EB]">Offline voice fallback</div>
+            <div className="text-[11px] text-[#6B7280]">
+              If the cloud voice hits its quota, use a local voice (Kokoro, Piper or macOS say) if installed. Sounds different from the cloud voice.
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            checked={offlineTts}
+            onChange={(e) => {
+              setOfflineTts(e.target.checked);
+              setOfflineTtsFallback(e.target.checked);
+            }}
             className="w-4 h-4 accent-[#E85D2A] rounded shrink-0"
           />
         </label>

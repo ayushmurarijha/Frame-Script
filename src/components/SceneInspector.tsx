@@ -1,3 +1,5 @@
+import { EASING_PRESETS, type EasingPresetId } from '../engine/keyframeEasing';
+import { COLOR_GRADE_PRESETS, type ColorGradePresetId } from '../engine/webglColorGrading';
 import { type ChangeEvent, useEffect, useRef, useState } from 'react';
 import { Loader2, Mic, Plus, RefreshCw, Search, Sparkles, Trash2, Upload, User } from 'lucide-react';
 import { inferStoryMotionConfig } from '../engine/storyMotionRenderer';
@@ -1231,6 +1233,51 @@ export function SceneInspector({
                 {CAMERA_MOTIONS.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="camera-easing" className="block text-[11px] text-[#9CA3AF] mb-1">
+                Camera Easing
+              </label>
+              <select
+                id="camera-easing"
+                value={scene.cameraEasing ?? ''}
+                onChange={(e) =>
+                  onUpdateScene(scene.id, (prev) => ({
+                    ...prev,
+                    cameraEasing: (e.target.value || undefined) as EasingPresetId | undefined,
+                  }))
+                }
+                className="w-full px-2 py-1.5 text-xs bg-[#0E1013] border border-white/[0.1] rounded-md text-[#F1F3F5] focus:outline-none focus:border-[#E85D2A]"
+              >
+                <option value="">Default (smooth)</option>
+                {(Object.keys(EASING_PRESETS) as EasingPresetId[]).map((id) => (
+                  <option key={id} value={id}>
+                    {id}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="color-grade" className="block text-[11px] text-[#9CA3AF] mb-1">
+                Colour Grade
+              </label>
+              <select
+                id="color-grade"
+                value={scene.colorGrade ?? 'none'}
+                onChange={(e) =>
+                  onUpdateScene(scene.id, (prev) => ({
+                    ...prev,
+                    colorGrade: e.target.value === 'none' ? undefined : (e.target.value as ColorGradePresetId),
+                  }))
+                }
+                className="w-full px-2 py-1.5 text-xs bg-[#0E1013] border border-white/[0.1] rounded-md text-[#F1F3F5] focus:outline-none focus:border-[#E85D2A]"
+              >
+                {(Object.keys(COLOR_GRADE_PRESETS) as ColorGradePresetId[]).map((id) => (
+                  <option key={id} value={id}>
+                    {id.replace(/-/g, ' ')}
                   </option>
                 ))}
               </select>
