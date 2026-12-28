@@ -24,6 +24,7 @@ import type {
   NarratorAvatarSettings,
   SceneItem,
   SubtitleSettings,
+  YouTubeKitResult,
 } from '../types/video';
 import {
   type DriveAuthState,
@@ -32,8 +33,17 @@ import {
   signInWithGoogleDrive,
   signOutGoogleDrive,
   subscribeDriveAuth,
+  hasDesktopBridge,
+  openDesktopSettings,
   uploadMp4ToGoogleDrive,
 } from '../utils/googleDrive';
+import {
+  isYouTubeConfigured,
+  setYouTubeThumbnail,
+  uploadVideoToYouTube,
+  type YouTubePrivacy,
+  type YouTubeUploadResult,
+} from '../utils/youtubeUpload';
 
 interface VideoMonitorProps {
   scenes: SceneItem[];
@@ -56,6 +66,8 @@ interface VideoMonitorProps {
   exportLabel: string;
   exportResult: ExportResult | null;
   projectTitle: string;
+  /** Generated title/description/tags/thumbnail used to pre-fill the YouTube draft upload. */
+  youtubeKit?: YouTubeKitResult | null;
   onTogglePlay: () => void;
   onSeek: (time: number) => void;
   onPrevScene: () => void;
@@ -101,6 +113,7 @@ export function VideoMonitor({
   exportLabel,
   exportResult,
   projectTitle,
+  youtubeKit,
   onTogglePlay,
   onSeek,
   onPrevScene,
@@ -122,6 +135,12 @@ export function VideoMonitor({
   const [driveProgress, setDriveProgress] = useState(0);
   const [driveError, setDriveError] = useState<string | null>(null);
   const [driveResult, setDriveResult] = useState<DriveUploadResult | null>(null);
+  const [ytUploading, setYtUploading] = useState(false);
+  const [ytProgress, setYtProgress] = useState(0);
+  const [ytError, setYtError] = useState<string | null>(null);
+  const [ytResult, setYtResult] = useState<YouTubeUploadResult | null>(null);
+  const [ytPrivacy, setYtPrivacy] = useState<YouTubePrivacy>('private');
+  const [ytNote, setYtNote] = useState<string | null>(null);
   const [safeZoneOverlay, setSafeZoneOverlay] = useState<'none' | 'yt-shorts' | 'ig-reels'>('none');
   const [showEndScreenGuide, setShowEndScreenGuide] = useState(false);
 
@@ -135,6 +154,10 @@ export function VideoMonitor({
     setDriveResult(null);
     setDriveError(null);
     setDriveProgress(0);
+    setYtResult(null);
+    setYtError(null);
+    setYtNote(null);
+    setYtProgress(0);
   }, [exportResult?.url]);
 
   // Direct 60fps canvas loop synced directly to audio clock during playback (zero React re-render delay)
@@ -227,6 +250,54 @@ export function VideoMonitor({
       onLog?.('Google Drive', msg, 'error');
     } finally {
       setDriveUploading(false);
+    }
+  };
+
+  const handleUploadToYouTube = async () => {
+    if (!exportResult || ytUploading) return;
+    setYtUploading(true);
+    setYtError(null);
+    setYtNote(null);
+    setYtProgress(3);
+    try {
+      if (!(await isYouTubeConfigured())) {
+        if (openDesktopSettings()) {
+          throw new Error('Add your Google Desktop Client ID in the Settings window that just opened, save, then try again.');
+        }
+        throw new Error('Add VITE_GOOGLE_CLIENT_ID to .env.local (and enable YouTube Data API v3) to upload from the browser.');
+      }
+      const title = youtubeKit?.titles?.[0] || projectTitle || 'FrameScript Video';
+      onLog?.('YouTube', `Uploading "${title}" as a ${ytPrivacy} draft (${(exportResult.blob.size / (1024 * 1024)).toFixed(1)} MB)...`);
+      const uploaded = await uploadVideoToYouTube(
+        exportResult.blob,
+        {
+          title,
+          description: youtubeKit?.description || `${projectTitle || ''}`.trim(),
+          tags: youtubeKit?.tags || [],
+          privacy: ytPrivacy,
+        },
+        setYtProgress,
+      );
+      setYtResult(uploaded);
+      onLog?.('YouTube', `Uploaded as ${ytPrivacy}: ${uploaded.url}`, 'success');
+      const thumb = youtubeKit?.thumbnailPreviewUrl;
+      if (thumb) {
+        try {
+          const blob = await (await fetch(thumb)).blob();
+          await setYouTubeThumbnail(uploaded.id, blob);
+          onLog?.('YouTube', 'Custom thumbnail set.', 'success');
+        } catch (thumbErr) {
+          const m = thumbErr instanceof Error ? thumbErr.message : 'unknown error';
+          setYtNote(`Video uploaded. Thumbnail was not set (${m}). Add it in YouTube Studio.`);
+          onLog?.('YouTube', `Thumbnail not set: ${m}`, 'warn');
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'YouTube upload failed.';
+      setYtError(msg);
+      onLog?.('YouTube', msg, 'error');
+    } finally {
+      setYtUploading(false);
     }
   };
 
@@ -451,6 +522,80 @@ export function VideoMonitor({
                 )}
 
                 {driveError && <div className="text-[11px] text-red-300">{driveError}</div>}
+                {!driveAuth.configured && hasDesktopBridge() && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      openDesktopSettings();
+                    }}
+                    className="self-start text-[11px] text-[#F59E0B] hover:text-[#FBBF24]"
+                  >
+                    Open desktop Settings
+                  </button>
+                )}
+              </div>
+
+              {/* YouTube draft upload */}
+              <div className="mt-3 p-3 rounded-md border border-white/[0.08] bg-[#101318] flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-[#E5E7EB]">YouTube Draft Upload</div>
+                    <div className="text-[11px] text-[#8B93A1] truncate">
+                      Uploads the MP4 with your generated title, description, tags and thumbnail. Never goes public automatically.
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <select
+                      value={ytPrivacy}
+                      onChange={(e) => setYtPrivacy(e.target.value as YouTubePrivacy)}
+                      disabled={ytUploading}
+                      aria-label="YouTube privacy"
+                      className="px-2 py-1.5 text-xs bg-[#0E1013] border border-white/[0.1] rounded text-[#F1F3F5]"
+                    >
+                      <option value="private">Private</option>
+                      <option value="unlisted">Unlisted</option>
+                    </select>
+                    {!ytResult && (
+                      <button
+                        type="button"
+                        onClick={() => void handleUploadToYouTube()}
+                        disabled={ytUploading}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#1F2530] hover:bg-[#2A3241] border border-white/[0.12] disabled:opacity-50 text-xs font-medium text-white transition-colors"
+                      >
+                        {ytUploading ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span>{ytProgress}%</span>
+                          </>
+                        ) : (
+                          <>
+                            <CloudUpload className="w-3.5 h-3.5 text-red-400" />
+                            <span>Upload to YouTube</span>
+                          </>
+                        )}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {ytResult && (
+                  <div className="flex items-center justify-between gap-2 text-xs text-emerald-300 pt-1 border-t border-white/[0.06]">
+                    <span className="inline-flex items-center gap-1.5 truncate">
+                      <Check className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">Uploaded as {ytPrivacy} draft</span>
+                    </span>
+                    <a
+                      href={ytResult.studioUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-[#F59E0B] hover:text-[#FBBF24] shrink-0"
+                    >
+                      <span>Open in Studio</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  </div>
+                )}
+                {ytNote && <div className="text-[11px] text-amber-300">{ytNote}</div>}
+                {ytError && <div className="text-[11px] text-red-300">{ytError}</div>}
               </div>
 
               <div className="mt-4 flex items-center justify-end gap-2.5 flex-wrap">

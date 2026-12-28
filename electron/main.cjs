@@ -73,6 +73,38 @@ function loadDriveCreds() {
   };
 }
 
+// Optional stock-photo providers. Keys are stored encrypted like the Gemini key and
+// forwarded to the bundled server as environment variables.
+const PHOTO_KEY_FIELDS = [
+  { field: 'pexelsKey', env: 'PEXELS_API_KEY', cfgEnc: 'encryptedPexelsKey', cfgPlain: 'plainPexelsKey' },
+  { field: 'pixabayKey', env: 'PIXABAY_API_KEY', cfgEnc: 'encryptedPixabayKey', cfgPlain: 'plainPixabayKey' },
+  { field: 'unsplashKey', env: 'UNSPLASH_ACCESS_KEY', cfgEnc: 'encryptedUnsplashKey', cfgPlain: 'plainUnsplashKey' },
+];
+
+function loadPhotoKeys() {
+  const cfg = readConfig();
+  const out = {};
+  for (const f of PHOTO_KEY_FIELDS) {
+    out[f.field] = decryptVal(cfg[f.cfgEnc], cfg[f.cfgPlain] || process.env[f.env] || '').trim();
+  }
+  return out;
+}
+
+function applyPhotoKeyPayload(cfg, payload) {
+  for (const f of PHOTO_KEY_FIELDS) {
+    const v = payload[f.field];
+    if (v === null) {
+      // explicit "remove saved key"
+      delete cfg[f.cfgEnc];
+      delete cfg[f.cfgPlain];
+    } else if (typeof v === 'string' && v.trim()) {
+      const e = encryptVal(v.trim());
+      cfg[f.cfgEnc] = e.enc;
+      cfg[f.cfgPlain] = e.plain;
+    }
+  }
+}
+
 function saveApiKey(payload) {
   const cfg = readConfig();
   if (typeof payload === 'string') {
@@ -99,6 +131,7 @@ function saveApiKey(payload) {
       cfg.encryptedDriveSecret = e.enc;
       cfg.plainDriveSecret = e.plain;
     }
+    applyPhotoKeyPayload(cfg, payload);
     writeConfig(cfg);
   }
 }
@@ -131,6 +164,15 @@ function bundledBinary(name) {
   }
 }
 
+function photoKeyEnv() {
+  const keys = loadPhotoKeys();
+  const env = {};
+  for (const f of PHOTO_KEY_FIELDS) {
+    if (keys[f.field]) env[f.env] = keys[f.field];
+  }
+  return env;
+}
+
 async function startServer() {
   const port = await getFreePort();
   const serverFile = path.join(app.getAppPath(), 'dist-server', 'server.mjs');
@@ -141,6 +183,7 @@ async function startServer() {
     PORT: String(port),
     TRUST_PROXY: '0',
     GEMINI_API_KEY: loadApiKey(),
+    ...photoKeyEnv(),
     FRAMESCRIPT_DIST: path.join(app.getAppPath(), 'dist'),
     FFMPEG_PATH: bundledBinary('ffmpeg'),
     FFPROBE_PATH: bundledBinary('ffprobe'),
@@ -202,7 +245,14 @@ function createMainWindow() {
     minHeight: 680,
     backgroundColor: '#0E1013',
     title: 'FrameScript Studio',
-    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+    webPreferences: {
+      // The preload exposes window.studioSettings (Drive/YouTube sign-in, native dialogs).
+      // Without it the app silently behaves like a plain browser tab.
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
   });
   mainWindow.loadURL(serverUrl);
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -226,9 +276,9 @@ function openSettings() {
     return;
   }
   settingsWindow = new BrowserWindow({
-    width: 520,
-    height: 360,
-    resizable: false,
+    width: 540,
+    height: 720,
+    resizable: true,
     minimizable: false,
     maximizable: false,
     parent: mainWindow || undefined,
@@ -251,18 +301,36 @@ function openSettings() {
 
 ipcMain.handle('settings:get', () => {
   const drive = loadDriveCreds();
+  const photo = loadPhotoKeys();
   return {
     hasKey: Boolean(loadApiKey()),
     driveClientId: drive.clientId,
     hasDriveSecret: Boolean(drive.clientSecret),
+    hasPexelsKey: Boolean(photo.pexelsKey),
+    hasPixabayKey: Boolean(photo.pixabayKey),
+    hasUnsplashKey: Boolean(photo.unsplashKey),
   };
+});
+ipcMain.handle('settings:open', () => {
+  openSettings();
+  return { ok: true };
 });
 ipcMain.handle('settings:save', async (_event, key) => {
   saveApiKey(key);
   await restartServer();
+  broadcastSettingsChanged();
   if (settingsWindow) settingsWindow.close();
   return { ok: true };
 });
+
+/** Tells the main window that Drive/photo settings changed so it can refresh without a manual reload. */
+function broadcastSettingsChanged() {
+  const drive = loadDriveCreds();
+  const payload = { driveConfigured: drive.clientId.length > 10 };
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('settings:changed', payload);
+  }
+}
 
 function buildMenu() {
   const isMac = process.platform === 'darwin';
@@ -377,7 +445,12 @@ ipcMain.handle('drive:config', () => {
   return { configured: clientId.length > 10 };
 });
 
-ipcMain.handle('drive:signIn', async () => {
+/**
+ * Shared Google loopback OAuth (RFC 8252 + PKCE) used by Drive and YouTube sign-in.
+ * `scope` is the space-separated list of Google scopes, `serviceName` only affects the wording
+ * of the browser pages.
+ */
+function googleLoopbackSignIn(scope, serviceName) {
   const { clientId, clientSecret } = loadDriveCreds();
   if (!clientId) {
     throw new Error('Add your Google Desktop Client ID in FrameScript Studio → Settings first.');
@@ -410,8 +483,8 @@ ipcMain.handle('drive:signIn', async () => {
         const returnedState = urlObj.searchParams.get('state');
         if (errParam || !code || returnedState !== state) {
           res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
-          res.end('<h2>Google Drive sign-in was cancelled.</h2><p>You can close this tab and return to FrameScript Studio.</p>');
-          finish(new Error(errParam || 'Google Drive sign-in was cancelled.'));
+          res.end(`<h2>${serviceName} sign-in was cancelled.</h2><p>You can close this tab and return to FrameScript Studio.</p>`);
+          finish(new Error(errParam || `${serviceName} sign-in was cancelled.`));
           return;
         }
 
@@ -433,7 +506,7 @@ ipcMain.handle('drive:signIn', async () => {
         const tokenData = await tokenResp.json();
         if (!tokenResp.ok || !tokenData.access_token) {
           res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8' });
-          res.end('<h2>Could not complete Google Drive sign-in.</h2><p>Check your Desktop Client ID/Secret in Settings.</p>');
+          res.end(`<h2>Could not complete ${serviceName} sign-in.</h2><p>Check your Desktop Client ID/Secret in Settings.</p>`);
           finish(new Error(tokenData.error_description || tokenData.error || 'Token exchange failed.'));
           return;
         }
@@ -452,7 +525,7 @@ ipcMain.handle('drive:signIn', async () => {
         } catch { /* non-fatal */ }
 
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end('<h2>Connected to Google Drive!</h2><p>You can close this tab and return to FrameScript Studio.</p>');
+        res.end(`<h2>Connected to ${serviceName}!</h2><p>You can close this tab and return to FrameScript Studio.</p>`);
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.focus();
         finish(null, { accessToken: tokenData.access_token, email, displayName });
       } catch (e) {
@@ -467,7 +540,7 @@ ipcMain.handle('drive:signIn', async () => {
       authUrl.searchParams.set('client_id', clientId);
       authUrl.searchParams.set('redirect_uri', redirectUri);
       authUrl.searchParams.set('response_type', 'code');
-      authUrl.searchParams.set('scope', 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.email');
+      authUrl.searchParams.set('scope', scope);
       authUrl.searchParams.set('code_challenge', codeChallenge);
       authUrl.searchParams.set('code_challenge_method', 'S256');
       authUrl.searchParams.set('state', state);
@@ -475,9 +548,25 @@ ipcMain.handle('drive:signIn', async () => {
       shell.openExternal(authUrl.toString());
     });
 
-    setTimeout(() => finish(new Error('Google Drive sign-in timed out. Please try again.')), 180_000);
+    setTimeout(() => finish(new Error(`${serviceName} sign-in timed out. Please try again.`)), 180_000);
   });
-});
+}
+
+ipcMain.handle('drive:signIn', () =>
+  googleLoopbackSignIn(
+    'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.email',
+    'Google Drive',
+  ),
+);
+
+// YouTube uploads need the YouTube Data API v3 enabled in the same Google Cloud project.
+ipcMain.handle('youtube:signIn', () =>
+  googleLoopbackSignIn(
+    'https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/userinfo.email',
+    'YouTube',
+  ),
+);
+
 
 ipcMain.handle('dialog:saveMp4', async (_ev, { defaultName, bytes }) => {
   const defaultDir = findLocalGoogleDriveDir();

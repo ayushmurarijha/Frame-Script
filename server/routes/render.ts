@@ -1,9 +1,10 @@
 import express, { type Express } from 'express';
 import {
-  appendSceneFrames,
+  appendSceneFramesAuto,
   cleanupRenderJob,
   encodeSceneSegment,
   finalizeRenderJob,
+  getJobResumeStatus,
   getRenderedMp4Path,
   initRenderJob,
   isValidJobId,
@@ -42,7 +43,7 @@ export function registerRenderRoutes(app: Express): void {
     }
   });
 
-  app.post('/api/render/scene-frames', (req, res) => {
+  app.post('/api/render/scene-frames', async (req, res) => {
     try {
       const { jobId, sceneIndex, startFrameIndex = 0, frames } = req.body as {
         jobId?: string;
@@ -53,7 +54,7 @@ export function registerRenderRoutes(app: Express): void {
       if (!jobId || typeof sceneIndex !== 'number' || !Array.isArray(frames)) {
         return res.status(400).json({ error: 'Missing jobId, sceneIndex, or frames.' });
       }
-      const out = appendSceneFrames({
+      const out = await appendSceneFramesAuto({
         jobId,
         sceneIndex,
         startFrameIndex,
@@ -70,11 +71,15 @@ export function registerRenderRoutes(app: Express): void {
 
   app.post('/api/render/encode-scene', async (req, res) => {
     try {
-      const { jobId, sceneIndex } = req.body as { jobId?: string; sceneIndex?: number };
+      const { jobId, sceneIndex, sceneHash } = req.body as { jobId?: string; sceneIndex?: number; sceneHash?: string };
       if (!jobId || typeof sceneIndex !== 'number') {
         return res.status(400).json({ error: 'Missing jobId or sceneIndex.' });
       }
-      const result = await encodeSceneSegment({ jobId, sceneIndex });
+      const result = await encodeSceneSegment({
+        jobId,
+        sceneIndex,
+        sceneHash: typeof sceneHash === 'string' ? sceneHash.slice(0, 64) : undefined,
+      });
       res.json(result);
     } catch (err) {
       logStructuredError('render.encode-scene', err);
@@ -82,6 +87,15 @@ export function registerRenderRoutes(app: Express): void {
         error: err instanceof Error ? err.message : 'FFmpeg failed while encoding scene segment.',
       });
     }
+  });
+
+  // Resume support: which scenes of an interrupted job can be reused for this project state.
+  app.post('/api/render/resume-status', (req, res) => {
+    const { jobId, sceneHashes } = req.body as { jobId?: string; sceneHashes?: unknown };
+    if (!jobId || !Array.isArray(sceneHashes) || !sceneHashes.every((h) => typeof h === 'string')) {
+      return res.status(400).json({ error: 'Missing jobId or sceneHashes.' });
+    }
+    res.json(getJobResumeStatus(jobId, sceneHashes as string[]));
   });
 
   app.post(
@@ -151,7 +165,7 @@ export function registerRenderRoutes(app: Express): void {
   app.post(
     '/api/render/binary-frames',
     express.raw({ type: 'application/octet-stream', limit: '64mb' }),
-    (req, res) => {
+    async (req, res) => {
       try {
         const jobId = String(req.headers['x-render-job-id'] || '');
         const sceneIndex = clampInt(Number(req.headers['x-scene-index']), 0, 5000, 0);
@@ -175,8 +189,8 @@ export function registerRenderRoutes(app: Express): void {
           framesBase64.push(raw.subarray(offset, offset + len).toString('base64'));
           offset += len;
         }
-        const written = appendSceneFrames({ jobId, sceneIndex, startFrameIndex: startFrame, framesDataUrls: framesBase64 });
-        res.json({ ok: true, written, mode: 'binary' });
+        const out = await appendSceneFramesAuto({ jobId, sceneIndex, startFrameIndex: startFrame, framesDataUrls: framesBase64 });
+        res.json({ ok: true, written: out.written, mode: out.mode === 'pipe' ? 'binary-pipe' : 'binary' });
       } catch (err: unknown) {
         logStructuredError('render-binary-frames', err);
         res.status(500).json({ error: err instanceof Error ? err.message : 'Binary frame upload failed' });

@@ -33,6 +33,26 @@ function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
 }
 
+/**
+ * Builds the `loudnorm` filter string. With measured stats from a first pass it runs in linear
+ * mode, which hits the target loudness accurately without the pumping of single-pass loudnorm.
+ */
+export function buildLoudnormFilter(
+  options: { targetLufs?: number; truePeakDb?: number; loudnessRange?: number; printJson?: boolean } = {},
+  twoPassStats?: LoudnormMeasuredStats,
+): string {
+  const targetLufs = Number(clamp(options.targetLufs ?? -14, -23, -9).toFixed(1));
+  const truePeak = Number(clamp(options.truePeakDb ?? -1.0, -3.0, -0.1).toFixed(1));
+  const lra = Number(clamp(options.loudnessRange ?? 11, 3, 18).toFixed(1));
+  let filter = `loudnorm=I=${targetLufs}:TP=${truePeak}:LRA=${lra}`;
+  if (twoPassStats) {
+    filter += `:measured_I=${twoPassStats.inputI}:measured_TP=${twoPassStats.inputTp}:measured_LRA=${twoPassStats.inputLra}:measured_thresh=${twoPassStats.inputThresh}:offset=${twoPassStats.targetOffset}:linear=true`;
+  } else if (options.printJson) {
+    filter += ':print_format=json';
+  }
+  return filter;
+}
+
 export function buildSidechainDuckingFilterGraph(
   options: SidechainDuckingOptions = {},
   twoPassStats?: LoudnormMeasuredStats,

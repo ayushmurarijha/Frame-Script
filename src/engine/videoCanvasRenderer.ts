@@ -31,6 +31,8 @@ import {
   getLogoWithoutWhiteBox,
   getSmartFaceFocalPoint,
 } from '../utils/visualIntelligence';
+import { applyEasingPreset, type EasingPresetId } from './keyframeEasing';
+import { buildCanvas2dFallbackFilter, getColorGradePreset } from './webglColorGrading';
 import { resolveFirstAppearanceLowerThird } from '../utils/motionTemplatesData';
 import { getCustomSceneTemplate } from './templatePluginLoader';
 import { renderSubtitleSafeMarginGrid } from '../utils/subtitleTypographyV2';
@@ -73,11 +75,13 @@ export function getCanvasDimensions(
 function getCameraTransform(
   motion: CameraMotion,
   progress: number,
+  easing?: EasingPresetId,
 ): { scale: number; tx: number; ty: number } {
   const clamped = Math.max(0, Math.min(1, progress));
   // Smooth cinematic easing blended with subtle continuous drift (never abrupt or robotic)
   const smooth = 0.5 - 0.5 * Math.cos(clamped * Math.PI);
-  const ease = clamped * 0.45 + smooth * 0.55;
+  // A chosen easing preset (cubic-bezier) overrides the default blend of linear drift and cosine.
+  const ease = easing && easing !== 'linear' ? applyEasingPreset(clamped, easing) : easing === 'linear' ? clamped : clamped * 0.45 + smooth * 0.55;
 
   switch (motion) {
     case 'zoom-in':
@@ -162,6 +166,22 @@ function drawSeamlessCoverImage(
   ctx.drawImage(img, dx, dy, dw, dh);
 }
 
+/** Runs `draw` with the scene's colour grade applied as a canvas filter (no-op without a grade). */
+function withColorGrade(ctx: CanvasRenderingContext2D, scene: SceneItem, draw: () => void) {
+  const grade = scene.colorGrade;
+  if (!grade || grade === 'none') {
+    draw();
+    return;
+  }
+  const previous = ctx.filter;
+  ctx.filter = buildCanvas2dFallbackFilter(getColorGradePreset(grade));
+  try {
+    draw();
+  } finally {
+    ctx.filter = previous || 'none';
+  }
+}
+
 function drawPhotoPanel(
   ctx: CanvasRenderingContext2D,
   rect: { x: number; y: number; w: number; h: number },
@@ -193,7 +213,7 @@ function drawPhotoPanel(
   if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
     const imgRatio = img.naturalWidth / img.naturalHeight;
     const boxRatio = w / h;
-    const cam = getCameraTransform(scene.cameraMotion, progress);
+    const cam = getCameraTransform(scene.cameraMotion, progress, scene.cameraEasing);
 
     // Evaluate upscaling threshold in canonical 720p reference dimensions so 1080p export
     // never flips a full-bleed preview photo into a framed inset card.
@@ -252,7 +272,7 @@ function drawPhotoPanel(
       ctx.save();
       drawRoundedRectPath(ctx, fx, fy, fw, fh, cornerR);
       ctx.clip();
-      drawSeamlessCoverImage(ctx, img, fx, fy, fw, fh, cam, focalBiasY);
+      withColorGrade(ctx, scene, () => drawSeamlessCoverImage(ctx, img, fx, fy, fw, fh, cam, focalBiasY));
       ctx.restore();
 
       if (cleanedLogo) {
@@ -263,7 +283,7 @@ function drawPhotoPanel(
       drawRoundedRectPath(ctx, fx, fy, fw, fh, cornerR);
       ctx.stroke();
     } else {
-      drawSeamlessCoverImage(ctx, img, x, y, w, h, cam, focalBiasY);
+      withColorGrade(ctx, scene, () => drawSeamlessCoverImage(ctx, img, x, y, w, h, cam, focalBiasY));
     }
 
     // Apply filmic color grading, volumetric light leak, subtle dust/bokeh, vignette & bottom scrim
@@ -333,7 +353,7 @@ function drawStatCardPanel(
       ctx.globalAlpha = 0.34;
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
-      const cam = getCameraTransform(scene.cameraMotion || 'zoom-in', progress);
+      const cam = getCameraTransform(scene.cameraMotion || 'zoom-in', progress, scene.cameraEasing);
       const minSafeScale = 1.0 + 2 * Math.max(Math.abs(cam.tx), Math.abs(cam.ty)) + 0.04;
       const effScale = Math.max(cam.scale, minSafeScale);
       const bgScale = Math.max(width / blurred.width, height / blurred.height) * effScale;

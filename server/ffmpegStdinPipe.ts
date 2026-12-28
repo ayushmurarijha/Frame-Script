@@ -18,6 +18,12 @@ export interface StdinPipeConfig {
   crf?: number;
   bitrateKbps?: number;
   audioInputPath?: string;
+  /**
+   * Full output-side argument list (filters, encoder, pixel format, ...). When set it replaces the
+   * built-in codec section and the caller keeps full control over scaling and colour flags, so a
+   * piped scene is encoded exactly like a scene read from JPEG files on disk.
+   */
+  customOutputArgs?: string[];
 }
 
 export function buildStdinPipeFfmpegArgs(config: StdinPipeConfig): string[] {
@@ -28,6 +34,13 @@ export function buildStdinPipeFfmpegArgs(config: StdinPipeConfig): string[] {
   const codec = config.videoCodec || 'libx264';
 
   const args: string[] = ['-y', '-hide_banner', '-loglevel', 'error'];
+
+  if (config.customOutputArgs) {
+    // `-framerate` is the demuxer option for image sequences; it matches the on-disk encode path.
+    args.push('-f', 'image2pipe', '-vcodec', 'mjpeg', '-framerate', String(fps), '-i', 'pipe:0');
+    args.push(...config.customOutputArgs, config.outputPath);
+    return args;
+  }
 
   if (inputFormat === 'rgba') {
     args.push(
@@ -101,6 +114,9 @@ export class FfmpegStdinPipeSession {
         else reject(new Error(`ffmpeg stdin pipe exited with code ${code}: ${this.stderrChunks.join('').trim()}`));
       });
     });
+    // An aborted or cancelled session is never awaited. Without this no-op handler Node would
+    // treat its rejection as unhandled and could take the whole server down.
+    this.exitPromise.catch(() => undefined);
   }
 
   public async writeFrame(frameBuffer: Uint8Array | Buffer): Promise<void> {

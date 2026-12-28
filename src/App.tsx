@@ -51,6 +51,10 @@ import {
   splitScriptIntoChapters,
 } from './utils/apiClient';
 import { parseUniversalScript } from './utils/scriptParser';
+import { runPreExportQa, type QaReport } from './utils/preExportQa';
+import PreExportQaDialog from './components/PreExportQaDialog';
+import TrackOverview from './components/TrackOverview';
+import { getOfflineTtsFallback } from './utils/offlineTtsPref';
 import {
   DEFAULT_EXPORT_FPS,
   DEFAULT_EXPORT_QUALITY,
@@ -774,6 +778,7 @@ export default function App() {
             voiceName,
             style: voiceStyle,
             trimDeadAir,
+            allowOfflineTts: getOfflineTtsFallback(),
           }),
         });
         const data = await parseJsonResponse<{
@@ -926,6 +931,7 @@ export default function App() {
                 voiceName,
                 style: voiceStyle,
                 trimDeadAir,
+                allowOfflineTts: getOfflineTtsFallback(),
               }),
             });
             const data = await parseJsonResponse<BatchTtsResponse>(resp);
@@ -1597,6 +1603,25 @@ export default function App() {
     reader.readAsDataURL(file);
   };
 
+  const [qaReport, setQaReport] = useState<QaReport | null>(null);
+
+  /** Runs the quality gate; exports immediately when it is clean, otherwise asks first. */
+  const requestExport = () => {
+    if (scenes.length === 0 || isExporting) return;
+    const report = runPreExportQa({
+      scenes,
+      title,
+      thumbnailText: youtubeKit?.thumbnailTexts?.[0],
+      hasVoice: (id) => scenes.find((s) => s.id === id)?.audioStatus === 'ready',
+    });
+    const needsReview = report.blockers > 0 || report.warnings > 0;
+    if (needsReview) {
+      setQaReport(report);
+      return;
+    }
+    void handleExportVideo();
+  };
+
   const handleExportVideo = async () => {
     if (scenes.length === 0 || isExporting) return;
     stopPlayback();
@@ -2172,7 +2197,7 @@ export default function App() {
           {scenes.length > 0 ? (
             <button
               type="button"
-              onClick={() => void handleExportVideo()}
+              onClick={requestExport}
               disabled={isExporting || isGenerating}
               className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-xs font-semibold text-white bg-[#E85D2A] hover:bg-[#D45020] disabled:opacity-45 transition-colors whitespace-nowrap shrink-0"
             >
@@ -2575,6 +2600,7 @@ export default function App() {
             exportLabel={exportLabel}
             exportResult={exportResult}
             projectTitle={title}
+            youtubeKit={youtubeKit}
             onTogglePlay={() => {
               if (isPlaying) {
                 stopPlayback();
@@ -2606,6 +2632,8 @@ export default function App() {
             onQuickGenerate={() => void handleGenerateVideo()}
             onLog={addDebugLog}
           />
+
+          <TrackOverview scenes={syncedScenes} onSelectScene={handleSelectScene} />
 
           <TimelineStrip
             scenes={syncedScenes}
@@ -3002,6 +3030,16 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+      {qaReport && (
+        <PreExportQaDialog
+          report={qaReport}
+          onCancel={() => setQaReport(null)}
+          onExportAnyway={() => {
+            setQaReport(null);
+            void handleExportVideo();
+          }}
+        />
       )}
     </div>
   );

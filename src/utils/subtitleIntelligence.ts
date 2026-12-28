@@ -100,12 +100,25 @@ export function hasDevanagariScript(text: string): boolean {
  * Resolves the safest canvas font stack: automatically prepends Noto Sans Devanagari
  * when Hindi/Marathi characters are present so matras never render as broken boxes.
  */
+/** Fonts the user loaded from their own files this session (family names as registered with FontFace). */
+const customSubtitleFonts = new Set<string>();
+
+export function registerCustomSubtitleFont(family: string): void {
+  const clean = family.replace(/["\\]/g, '').trim();
+  if (clean) customSubtitleFonts.add(clean);
+}
+
+export function listCustomSubtitleFonts(): string[] {
+  return [...customSubtitleFonts];
+}
+
 export function resolveSubtitleFontStack(
   fontFamily: SubtitleFontFamily | undefined,
   sampleText: string,
 ): string {
   const found = CURATED_SUBTITLE_FONTS.find((f) => f.id === fontFamily);
-  const base = found ? found.cssFamily : '"Plus Jakarta Sans", sans-serif';
+  const custom = !found && fontFamily && customSubtitleFonts.has(String(fontFamily)) ? String(fontFamily) : null;
+  const base = found ? found.cssFamily : custom ? `"${custom}", sans-serif` : '"Plus Jakarta Sans", sans-serif';
   if (hasDevanagariScript(sampleText) && !base.includes('Noto Sans Devanagari')) {
     return `"Noto Sans Devanagari", ${base}`;
   }

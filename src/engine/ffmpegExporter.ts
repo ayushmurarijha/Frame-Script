@@ -10,6 +10,14 @@ import type {
   SubtitleSettings,
 } from '../types/video';
 import { parseJsonResponse } from '../utils/apiClient';
+import {
+  clearResumeRecord,
+  computeSceneHashes,
+  fingerprintGlobals,
+  fnv1a,
+  loadResumeRecord,
+  saveResumeRecord,
+} from '../utils/renderResume';
 import { composeBackgroundMusic, encodeAudioBufferToWavBytes, scheduleTransitionSfx } from './musicComposer';
 import {
   analyzeBufferLoudness,
@@ -460,6 +468,26 @@ export async function exportProjectWithFfmpeg(params: {
   const { width, height } = getCanvasDimensions(aspectRatio, resolution);
   let jobId = '';
 
+  // Fingerprints let an interrupted export (sleep, network drop) continue from the last good scene.
+  const sceneHashes = computeSceneHashes(
+    quantizedScenes,
+    fingerprintGlobals({
+      width,
+      height,
+      fps: renderFps,
+      quality,
+      subtitles,
+      narrator,
+      audioSettings,
+      voiceDurations: quantizedScenes.map((sc) => voiceBuffers.get(sc.id)?.duration ?? 0),
+      musicSeconds: musicBuffer?.duration ?? 0,
+    }),
+  );
+  const projectFingerprint = fnv1a(sceneHashes.join(','));
+  const completedScenes = new Set<number>();
+  let resumedJob = false;
+  let hasSavedProgress = false;
+
   const checkAborted = () => {
     if (signal?.aborted) {
       throw new Error('Export cancelled.');
@@ -467,64 +495,90 @@ export async function exportProjectWithFfmpeg(params: {
   };
 
   try {
+    // Continue an interrupted export of this exact project state if the server still holds it.
+    const resumeRecord = loadResumeRecord();
+    if (resumeRecord && resumeRecord.projectFingerprint === projectFingerprint) {
+      try {
+        const statusResp = await fetch('/api/render/resume-status', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal,
+          body: JSON.stringify({ jobId: resumeRecord.jobId, sceneHashes }),
+        });
+        const status = await parseJsonResponse<{ alive?: boolean; hasAudio?: boolean; pending?: number[]; completed?: number }>(statusResp);
+        if (statusResp.ok && status.alive && status.hasAudio && (status.completed ?? 0) > 0) {
+          const pending = new Set(status.pending ?? []);
+          for (let i = 0; i < quantizedScenes.length; i++) if (!pending.has(i)) completedScenes.add(i);
+          jobId = resumeRecord.jobId;
+          resumedJob = true;
+          onLog?.('FFmpeg Export', `Resuming interrupted export: ${completedScenes.size} of ${quantizedScenes.length} scenes are already rendered.`, 'success');
+        }
+      } catch {
+        // resume is a shortcut only; fall through to a fresh render
+      }
+    }
+
     onProgress(2, `Initializing ${resolution.toUpperCase()} FFmpeg render...`);
     onLog?.('FFmpeg Export', `Starting ${width}x${height} @ ${renderFps}fps (${EXPORT_QUALITY_PROFILES[quality].label} quality) render for ${quantizedScenes.length} scenes.`);
 
-    // 1. Initialize server FFmpeg workspace
-    const initResp = await fetch('/api/render/init', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal,
-      body: JSON.stringify({ width, height, fps: renderFps, quality }),
-    });
-    const initData = await parseJsonResponse<{ jobId?: string; error?: string }>(initResp);
-    if (!initResp.ok || !initData.jobId) {
-      throw new Error(initData.error || 'Could not start FFmpeg render job.');
-    }
-    jobId = initData.jobId;
+    if (!resumedJob) {
+      // 1. Initialize server FFmpeg workspace
+      const initResp = await fetch('/api/render/init', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal,
+        body: JSON.stringify({ width, height, fps: renderFps, quality }),
+      });
+      const initData = await parseJsonResponse<{ jobId?: string; error?: string }>(initResp);
+      if (!initResp.ok || !initData.jobId) {
+        throw new Error(initData.error || 'Could not start FFmpeg render job.');
+      }
+      jobId = initData.jobId;
 
-    // 2. Render master stereo WAV track (voice + music + SFX + fadeout) aligned to exact frame boundaries
-    checkAborted();
-    onProgress(5, 'Mixing master studio audio (voice + music + SFX)...');
-    const wavBytes = await renderMasterMixWavBytes({
-      scenes: quantizedScenes,
-      audioSettings,
-      voiceBuffers,
-      musicBuffer,
-    });
-    checkAborted();
-
-    const AUDIO_CHUNK_BYTES = 3 * 1024 * 1024;
-    const totalAudioChunks = Math.max(1, Math.ceil(wavBytes.byteLength / AUDIO_CHUNK_BYTES));
-    for (let cIdx = 0; cIdx < totalAudioChunks; cIdx++) {
+      // 2. Render master stereo WAV track (voice + music + SFX + fadeout) aligned to exact frame boundaries
       checkAborted();
-      const startByte = cIdx * AUDIO_CHUNK_BYTES;
-      const endByte = Math.min(wavBytes.byteLength, startByte + AUDIO_CHUNK_BYTES);
-      const chunkSlice = wavBytes.subarray(startByte, endByte);
-      const chunkBlob = new Blob([new Uint8Array(chunkSlice)], { type: 'application/octet-stream' });
+      onProgress(5, 'Mixing master studio audio (voice + music + SFX)...');
+      const wavBytes = await renderMasterMixWavBytes({
+        scenes: quantizedScenes,
+        audioSettings,
+        voiceBuffers,
+        musicBuffer,
+      });
+      checkAborted();
 
-      if (totalAudioChunks > 1) {
-        onProgress(
-          5 + Math.round(((cIdx + 1) / totalAudioChunks) * 4),
-          `Uploading studio audio (${cIdx + 1}/${totalAudioChunks})...`,
+      const AUDIO_CHUNK_BYTES = 3 * 1024 * 1024;
+      const totalAudioChunks = Math.max(1, Math.ceil(wavBytes.byteLength / AUDIO_CHUNK_BYTES));
+      for (let cIdx = 0; cIdx < totalAudioChunks; cIdx++) {
+        checkAborted();
+        const startByte = cIdx * AUDIO_CHUNK_BYTES;
+        const endByte = Math.min(wavBytes.byteLength, startByte + AUDIO_CHUNK_BYTES);
+        const chunkSlice = wavBytes.subarray(startByte, endByte);
+        const chunkBlob = new Blob([new Uint8Array(chunkSlice)], { type: 'application/octet-stream' });
+
+        if (totalAudioChunks > 1) {
+          onProgress(
+            5 + Math.round(((cIdx + 1) / totalAudioChunks) * 4),
+            `Uploading studio audio (${cIdx + 1}/${totalAudioChunks})...`,
+          );
+        }
+
+        const audioResp = await fetchWithRetry(
+          `/api/render/audio/${encodeURIComponent(jobId)}?append=${cIdx > 0 ? '1' : '0'}&offset=${startByte}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            signal,
+            body: chunkBlob,
+          },
         );
+        if (!audioResp.ok) {
+          const audioErr = await parseJsonResponse<{ error?: string }>(audioResp);
+          throw new Error(audioErr.error || 'Failed to upload master audio track.');
+        }
       }
-
-      const audioResp = await fetchWithRetry(
-        `/api/render/audio/${encodeURIComponent(jobId)}?append=${cIdx > 0 ? '1' : '0'}&offset=${startByte}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/octet-stream' },
-          signal,
-          body: chunkBlob,
-        },
-      );
-      if (!audioResp.ok) {
-        const audioErr = await parseJsonResponse<{ error?: string }>(audioResp);
-        throw new Error(audioErr.error || 'Failed to upload master audio track.');
-      }
+      onLog?.('FFmpeg Audio', `Mixed & uploaded ${(wavBytes.byteLength / (1024 * 1024)).toFixed(2)} MB studio WAV.`);
+      saveResumeRecord({ jobId, projectFingerprint, savedAt: Date.now() });
     }
-    onLog?.('FFmpeg Audio', `Mixed & uploaded ${(wavBytes.byteLength / (1024 * 1024)).toFixed(2)} MB studio WAV.`);
 
     const totalRenderDuration = quantizedScenes.reduce((sum, s) => sum + s.duration, 0);
     const frameBatchSize = totalRenderDuration > 300 ? 24 : FRAME_BATCH_SIZE;
@@ -557,6 +611,11 @@ export async function exportProjectWithFfmpeg(params: {
       const scene = quantizedScenes[sceneIdx];
       const dur = scene.duration;
       const sceneFrameCount = Math.max(12, Math.round(dur * renderFps));
+      if (completedScenes.has(sceneIdx)) {
+        renderedFramesTotal += sceneFrameCount;
+        sceneStartTimelineSec += dur;
+        continue;
+      }
 
       const elapsedSec = Math.max(0.2, (performance.now() - renderStartMs) / 1000);
       const currentFps = renderedFramesTotal > 0 ? renderedFramesTotal / elapsedSec : renderFps;
@@ -641,12 +700,13 @@ export async function exportProjectWithFfmpeg(params: {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           signal,
-          body: JSON.stringify({ jobId, sceneIndex: idxToEncode }),
+          body: JSON.stringify({ jobId, sceneIndex: idxToEncode, sceneHash: sceneHashes[idxToEncode] }),
         });
         if (!encResp.ok) {
           const encErr = await parseJsonResponse<{ error?: string }>(encResp);
           throw new Error(encErr.error || `FFmpeg failed encoding scene ${idxToEncode + 1}.`);
         }
+        hasSavedProgress = true;
       })(sceneIdx);
       pendingEncodes.push(encodeTask);
       if (pendingEncodes.length >= MAX_PARALLEL_ENCODES) {
@@ -686,6 +746,7 @@ export async function exportProjectWithFfmpeg(params: {
 
     // Clean temporary render folder cleanly after downloading the blob to browser memory
     void fetch(`/api/render/${encodeURIComponent(jobId)}`, { method: 'DELETE' }).catch(() => {});
+    clearResumeRecord();
 
     onProgress(100, 'MP4 export ready');
     notifyExportComplete(resolution, (blob.size / (1024 * 1024)).toFixed(2));
@@ -703,9 +764,13 @@ export async function exportProjectWithFfmpeg(params: {
       mimeType: 'video/mp4',
     };
   } catch (err) {
-    if (jobId) {
+    const cancelled = err instanceof Error && err.message === 'Export cancelled.';
+    if (jobId && (cancelled || (completedScenes.size === 0 && !resumedJob && !hasSavedProgress))) {
       void fetch(`/api/render/${encodeURIComponent(jobId)}`, { method: 'DELETE' }).catch(() => {});
+      clearResumeRecord();
     }
+    // Otherwise the job (and the rendered scene segments) stay on the server so the next export
+    // of the same project can continue instead of starting over.
     throw err;
   }
 }

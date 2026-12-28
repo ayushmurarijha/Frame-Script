@@ -5,7 +5,7 @@
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
     <title>Settings</title>
     <style>
-      body { margin: 0; padding: 24px; background: #0e1013; color: #f1f3f5; font: 13px/1.5 -apple-system, "Segoe UI", system-ui, sans-serif; }
+      body { margin: 0; padding: 24px; overflow-y: auto; background: #0e1013; color: #f1f3f5; font: 13px/1.5 -apple-system, "Segoe UI", system-ui, sans-serif; }
       h1 { font-size: 16px; margin: 0 0 4px; }
       h2 { font-size: 14px; margin: 18px 0 4px; padding-top: 14px; border-top: 1px solid #22262e; }
       p { color: #8b93a1; margin: 0 0 12px; font-size: 12px; }
@@ -33,6 +33,16 @@
     <label for="driveClientSecret">Google Client Secret (if required by your OAuth client)</label>
     <input id="driveClientSecret" type="password" autocomplete="off" spellcheck="false" placeholder="Optional client secret" />
 
+    <h2>Photo Sources (Optional, free keys)</h2>
+    <p>Wikimedia and Openverse work without keys. Add free keys to get far more photos: <strong>Pexels</strong> (pexels.com/api), <strong>Pixabay</strong> (pixabay.com/api/docs), <strong>Unsplash</strong> (unsplash.com/developers, the Access Key).</p>
+    <label for="pexelsKey">Pexels API Key</label>
+    <input id="pexelsKey" type="password" autocomplete="off" spellcheck="false" placeholder="Optional" />
+    <label for="pixabayKey">Pixabay API Key</label>
+    <input id="pixabayKey" type="password" autocomplete="off" spellcheck="false" placeholder="Optional" />
+    <label for="unsplashKey">Unsplash Access Key</label>
+    <input id="unsplashKey" type="password" autocomplete="off" spellcheck="false" placeholder="Optional" />
+    <small>Leave a field blank to keep its saved key. Type <code>remove</code> to delete a saved key.</small>
+
     <small>Keys are stored encrypted on this computer using the OS keychain.</small>
     <div id="status" role="status"></div>
     <div class="row">
@@ -43,6 +53,11 @@
       const keyInput = document.getElementById('key');
       const driveIdInput = document.getElementById('driveClientId');
       const driveSecretInput = document.getElementById('driveClientSecret');
+      const photoInputs = {
+        pexelsKey: document.getElementById('pexelsKey'),
+        pixabayKey: document.getElementById('pixabayKey'),
+        unsplashKey: document.getElementById('unsplashKey'),
+      };
       const save = document.getElementById('save');
       const status = document.getElementById('status');
 
@@ -50,6 +65,9 @@
         if (info?.hasKey) keyInput.placeholder = 'A Gemini key is saved. Leave blank to keep it.';
         if (info?.driveClientId) driveIdInput.value = info.driveClientId;
         if (info?.hasDriveSecret) driveSecretInput.placeholder = 'A client secret is saved. Leave blank to keep it.';
+        if (info?.hasPexelsKey) photoInputs.pexelsKey.placeholder = 'Saved. Leave blank to keep it.';
+        if (info?.hasPixabayKey) photoInputs.pixabayKey.placeholder = 'Saved. Leave blank to keep it.';
+        if (info?.hasUnsplashKey) photoInputs.unsplashKey.placeholder = 'Saved. Leave blank to keep it.';
       });
 
       document.getElementById('cancel').addEventListener('click', () => window.close());
@@ -57,10 +75,17 @@
         save.disabled = true;
         status.textContent = 'Saving…';
         try {
+          const photoPayload = {};
+          for (const [name, input] of Object.entries(photoInputs)) {
+            const v = input.value.trim();
+            if (v.toLowerCase() === 'remove') photoPayload[name] = null;
+            else if (v) photoPayload[name] = v;
+          }
           await window.studioSettings.save({
             geminiKey: keyInput.value.trim(),
             driveClientId: driveIdInput.value.trim(),
             driveClientSecret: driveSecretInput.value.trim(),
+            ...photoPayload,
           });
         } catch (e) {
           status.textContent = 'Could not save. Please try again.';

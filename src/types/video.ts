@@ -199,6 +199,9 @@ export interface TranscriptChunk {
   text: string;
 }
 
+import type { EasingPresetId } from '../engine/keyframeEasing';
+import type { ColorGradePresetId } from '../engine/webglColorGrading';
+
 export interface SceneItem {
   id: string;
   /** Sound effects (from '''triple quotes''' in the script) played at the start of this scene. */
@@ -218,6 +221,10 @@ export interface SceneItem {
   photoCandidates: CelebrityPhotoCandidate[];
   stickman: StickmanConfig;
   cameraMotion: CameraMotion;
+  /** Optional cubic-bezier easing for the camera move (default is the built-in smooth blend). */
+  cameraEasing?: EasingPresetId;
+  /** Optional per-scene colour grade applied to the scene photo. */
+  colorGrade?: ColorGradePresetId;
   bgTheme: SceneBgTheme;
   cinematicMood?: CinematicMood;
   calloutStat?: string;

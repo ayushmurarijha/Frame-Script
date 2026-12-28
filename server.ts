@@ -8,6 +8,12 @@ import { fileURLToPath } from 'url';
 import { GoogleGenAI, type LiveServerMessage, Modality, ThinkingLevel, Type } from '@google/genai';
 import { tightenInternalPcmGaps } from './server/audioPostProcess.ts';
 import {
+  detectOfflineTtsEngines,
+  isOfflineFallbackStatus,
+  offlineTtsAvailable,
+  synthesizeOfflineClip,
+} from './server/localOfflineTts.ts';
+import {
   appendSceneFrames,
   checkFfmpegStatus,
   cleanupRenderJob,
@@ -3778,6 +3784,17 @@ Rules:
       } else {
         console.error('TTS generation error:', err);
       }
+      // Opt-in local voice (Kokoro / Piper / macOS say) when the cloud voice is unavailable.
+      if ((req.body as { allowOfflineTts?: boolean })?.allowOfflineTts === true && isOfflineFallbackStatus(formatted.status) && offlineTtsAvailable()) {
+        try {
+          const body = req.body as { text?: string };
+          const clip = await synthesizeOfflineClip({ text: normalizeTextForTts(sanitizeSpokenLine(body.text || '') || (body.text || '').trim()) });
+          console.warn(`Cloud TTS unavailable (${formatted.status}); used local engine ${clip.engine}.`);
+          return res.json({ ...clip, offlineEngine: clip.engine });
+        } catch (offlineErr) {
+          console.warn('Offline TTS fallback failed:', offlineErr instanceof Error ? offlineErr.message : offlineErr);
+        }
+      }
       res.status(formatted.status).json({
         error: formatted.message,
         retryAfterSeconds: formatted.retryAfterSeconds,
@@ -3925,12 +3942,42 @@ Rules:
       } else {
         console.error('Batch TTS generation error:', err);
       }
+      if ((req.body as { allowOfflineTts?: boolean })?.allowOfflineTts === true && isOfflineFallbackStatus(formatted.status) && offlineTtsAvailable()) {
+        try {
+          const segs = ((req.body as { segments?: unknown }).segments as unknown[]) || [];
+          const offlineClips: Array<{ sceneIndex: number; audioBase64: string; mimeType: string; durationSec: number }> = [];
+          let engine = '';
+          for (let i = 0; i < segs.length; i++) {
+            const raw = typeof segs[i] === 'string' ? (segs[i] as string).trim() : '';
+            const text = normalizeTextForTts(sanitizeSpokenLine(raw) || raw);
+            if (!text) continue;
+            const clip = await synthesizeOfflineClip({ text });
+            engine = clip.engine;
+            offlineClips.push({ sceneIndex: i, audioBase64: clip.audioBase64, mimeType: clip.mimeType, durationSec: clip.durationSec });
+          }
+          if (offlineClips.length > 0) {
+            console.warn(`Cloud batch TTS unavailable (${formatted.status}); used local engine ${engine} for ${offlineClips.length} scenes.`);
+            return res.json({
+              sceneClips: offlineClips,
+              totalDurationSec: Number(offlineClips.reduce((a, c) => a + c.durationSec, 0).toFixed(2)),
+              mimeType: 'audio/wav',
+              offlineEngine: engine,
+            });
+          }
+        } catch (offlineErr) {
+          console.warn('Offline batch TTS fallback failed:', offlineErr instanceof Error ? offlineErr.message : offlineErr);
+        }
+      }
       res.status(formatted.status).json({
         error: formatted.message,
         retryAfterSeconds: formatted.retryAfterSeconds,
         quotaType: formatted.quotaType,
       });
     }
+  });
+
+  app.get('/api/tts/offline-engines', (_req, res) => {
+    res.json({ engines: detectOfflineTtsEngines() });
   });
 
   // 6. Server API & FFmpeg Health Tester (zero UI key inputs)
